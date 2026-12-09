@@ -1,0 +1,225 @@
+name: FNet build
+
+# Builds the FNet binaries (algod, goal, kmd, node_exporter) and the
+# tasosbit/algod-fnet Docker image on every push to an fnet* branch, and keeps
+# both as workflow artifacts.
+#
+# Publishing is manual, from the branch FNet runs (FNET_PUBLISH_BRANCH,
+# default fnet5), and only for its current tip:
+#   gh workflow run fnet.yml --repo tasosbit/go-algorand --ref fnet5 -f publish=true
+# (GitHub lists manual runs only for workflows that are also on the default
+# branch.) Publishing
+#   1. uploads the binaries to the R2 bucket behind static.fnet.algorand.tech
+#      and downloads them back the way nodes do,
+#   2. pushes the image built by the build job as :<version>, :<commit> and
+#      :latest,
+#   3. commits version.txt and SHA256SUMS to the fnet.algorand.tech site repo
+#      and waits until the live site serves them.
+# Docker nodes follow :latest and bare-metal nodes follow SHA256SUMS, so
+# publishing upgrades the network. Every credential is checked before step 1.
+#
+# Secrets, used only by the publish job. Keep them in the "fnet-publish"
+# environment, and limit that environment to the publish branch:
+#   DOCKERHUB_USERNAME, DOCKERHUB_TOKEN          push to the image repo
+#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID  R2 object write on the bucket
+#   FNET_SITE_TOKEN                              contents:write on the site repo
+# Optional repo variables: FNET_PUBLISH_BRANCH, FNET_IMAGE, FNET_R2_BUCKET,
+# FNET_SITE_REPO (other defaults are in scripts/fnet/common.sh).
+
+on:
+  push:
+    branches:
+      - 'fnet*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish to FNet nodes: R2 binaries, Docker :latest, site SHA256SUMS'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  FNET_PUBLISH_BRANCH: ${{ vars.FNET_PUBLISH_BRANCH || 'fnet5' }}
+  FNET_IMAGE: ${{ vars.FNET_IMAGE || 'tasosbit/algod-fnet' }}
+  FNET_R2_BUCKET: ${{ vars.FNET_R2_BUCKET || 'fnet-binaries' }}
+
+jobs:
+  build:
+    name: Build binaries and image
+    runs-on: ubuntu-24.04
+    concurrency:
+      # Per event, so a push never cancels a publish run's build.
+      group: fnet-build-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'push' }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+        with:
+          cache-prefix: fnet-build
+
+      - name: Build libsodium
+        uses: ./.github/actions/setup-test
+
+      - name: Build binaries
+        run: scripts/fnet/build.sh "$RUNNER_TEMP/fnet"
+
+      - name: Read version
+        id: version
+        run: |
+          {
+            echo "version=$(sed -n 's/^version=//p' "$RUNNER_TEMP/fnet/version.txt")"
+            echo "commit=$(sed -n 's/^commit=//p' "$RUNNER_TEMP/fnet/version.txt")"
+          } >>"$GITHUB_OUTPUT"
+          {
+            echo '### FNet build'
+            echo '```'
+            cat "$RUNNER_TEMP/fnet/version.txt" "$RUNNER_TEMP/fnet/SHA256SUMS"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Build Docker image
+        run: |
+          scripts/fnet/docker-build.sh "$RUNNER_TEMP/fnet"
+          # Publish pushes this very image, so a re-run pushes the same
+          # digest and doesn't restart the docker nodes a second time.
+          mkdir -p "$RUNNER_TEMP/fnet-image"
+          docker save \
+            "$FNET_IMAGE:${{ steps.version.outputs.version }}" \
+            "$FNET_IMAGE:${{ steps.version.outputs.commit }}" \
+            "$FNET_IMAGE:latest" \
+            | gzip >"$RUNNER_TEMP/fnet-image/image.tar.gz"
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnet-${{ steps.version.outputs.version }}
+          path: ${{ runner.temp }}/fnet
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnet-image-${{ steps.version.outputs.version }}
+          path: ${{ runner.temp }}/fnet-image
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    name: Publish to FNet
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-24.04
+    environment: fnet-publish
+    concurrency:
+      group: fnet-publish
+      cancel-in-progress: false
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check this is the tip of the publish branch
+        env:
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/$FNET_PUBLISH_BRANCH" ]; then
+            echo "::error::Publishing runs only on $FNET_PUBLISH_BRANCH, not $GITHUB_REF."
+            exit 1
+          fi
+          # Refuses re-runs of old publish runs, and runs queued behind a newer push.
+          tip=$(git ls-remote origin "$GITHUB_REF" | cut -f1)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_SHA is no longer the tip of $FNET_PUBLISH_BRANCH ($tip). Publish from the tip."
+            exit 1
+          fi
+          if [ "$BUILD_COMMIT" != "${GITHUB_SHA:0:8}" ]; then
+            echo "::error::the build is of $BUILD_COMMIT, not ${GITHUB_SHA:0:8}."
+            exit 1
+          fi
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: fnet-${{ needs.build.outputs.version }}
+          path: ${{ runner.temp }}/fnet
+
+      - name: Download image
+        uses: actions/download-artifact@v4
+        with:
+          name: fnet-image-${{ needs.build.outputs.version }}
+          path: ${{ runner.temp }}/fnet-image
+
+      # Preflight: check every credential before anything reaches the nodes.
+      - name: Check out site repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.FNET_SITE_REPO || 'tasosbit/fnet-algorand-green' }}
+          token: ${{ secrets.FNET_SITE_TOKEN }}
+          path: site
+
+      - name: Check site push access
+        run: |
+          git -C site config user.name 'github-actions[bot]'
+          git -C site config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C site push --dry-run origin HEAD
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check Cloudflare access
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          source scripts/fnet/common.sh
+          { [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; } || fnet_die "Cloudflare secrets are not set"
+          # Write and delete a probe object: the same permission the upload needs.
+          probe=".fnet-ci-preflight-$GITHUB_RUN_ID"
+          echo "$GITHUB_RUN_ID" >"$RUNNER_TEMP/probe"
+          npx --yes "wrangler@$FNET_WRANGLER_VERSION" r2 object put "$FNET_R2_BUCKET/$probe" --file "$RUNNER_TEMP/probe" --remote
+          npx --yes "wrangler@$FNET_WRANGLER_VERSION" r2 object delete "$FNET_R2_BUCKET/$probe" --remote
+
+      # Side effects start here.
+      - name: Upload binaries to R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: scripts/fnet/publish-binaries.sh "$RUNNER_TEMP/fnet"
+
+      - name: Push Docker image
+        run: |
+          docker load -i "$RUNNER_TEMP/fnet-image/image.tar.gz"
+          scripts/fnet/docker-push.sh "$RUNNER_TEMP/fnet"
+
+      - name: Update version.txt and SHA256SUMS on the site
+        run: scripts/fnet/update-site.sh "$RUNNER_TEMP/fnet" site --push
+
+      - name: Wait for the site to serve them
+        run: scripts/fnet/wait-live.sh "$RUNNER_TEMP/fnet"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Published ${{ needs.build.outputs.version }} (${{ needs.build.outputs.commit }})"
+            echo "- image: \`$FNET_IMAGE:${{ needs.build.outputs.version }}\`, \`:${{ needs.build.outputs.commit }}\`, \`:latest\`"
+            echo "- binaries: https://fnet.algorand.tech/static/SHA256SUMS"
+          } >>"$GITHUB_STEP_SUMMARY"
