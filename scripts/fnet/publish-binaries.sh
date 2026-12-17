@@ -15,8 +15,11 @@
 # Usage: scripts/fnet/publish-binaries.sh DIR
 #
 # Environment:
-#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID  required, for wrangler
-#   FNET_R2_BUCKET, FNET_DOWNLOAD_URL            see common.sh
+#   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY  required: S3 keys of an R2 API
+#                                           token with Object Read & Write on
+#                                           the bucket
+#   CLOUDFLARE_ACCOUNT_ID                   required unless FNET_R2_ENDPOINT is set
+#   FNET_R2_BUCKET, FNET_R2_ENDPOINT, FNET_DOWNLOAD_URL  see common.sh
 
 set -euo pipefail
 
@@ -27,17 +30,11 @@ source scripts/fnet/common.sh
 DIR="$1"
 fnet_require_publishable "$DIR"
 
-[ -n "${CLOUDFLARE_API_TOKEN:-}" ] || fnet_die "CLOUDFLARE_API_TOKEN is not set"
-[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || fnet_die "CLOUDFLARE_ACCOUNT_ID is not set"
-
-wrangler=(npx --yes "wrangler@$FNET_WRANGLER_VERSION")
+fnet_r2_setup
 
 for bin in "${FNET_BINARIES[@]}"; do
-    fnet_log "uploading $bin ($(du -h "$DIR/$bin" | cut -f1)) to r2://$FNET_R2_BUCKET/$bin"
-    "${wrangler[@]}" r2 object put "$FNET_R2_BUCKET/$bin" \
-        --file "$DIR/$bin" \
-        --content-type application/octet-stream \
-        --remote
+    fnet_log "uploading $bin ($(du -h "$DIR/$bin" | cut -f1)) to R2 bucket $FNET_R2_BUCKET"
+    fnet_r2_put "$DIR/$bin" "$bin" || fnet_die "upload of $bin failed"
 done
 
 tmp=$(mktemp -d)
