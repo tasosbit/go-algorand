@@ -21,9 +21,9 @@ name: FNet build
 # Secrets, used only by the publish job. Keep them in the "fnet-publish"
 # environment, and limit that environment to the publish branch:
 #   DOCKERHUB_USERNAME, DOCKERHUB_TOKEN          push to the image repo
-#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID  account API token with
-#       "Workers R2 Storage: Edit" (wrangler uses the REST API, which rejects
-#       bucket-scoped "Object Read & Write" R2 tokens)
+#   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY       S3 keys of an R2 API token
+#       with "Object Read & Write" on the bucket only
+#   CLOUDFLARE_ACCOUNT_ID                        account that owns the bucket
 #   FNET_SITE_TOKEN                              contents:write on the site repo
 # Optional repo variables: FNET_PUBLISH_BRANCH, FNET_IMAGE, FNET_R2_BUCKET,
 # FNET_SITE_REPO (other defaults are in scripts/fnet/common.sh).
@@ -181,29 +181,22 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Check Cloudflare access
+      - name: Check R2 access
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
+          aws --version
           source scripts/fnet/common.sh
-          { [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; } || fnet_die "Cloudflare secrets are not set"
-          # Write and delete a probe object: the same permission the upload needs.
-          probe=".fnet-ci-preflight-$GITHUB_RUN_ID"
-          echo "$GITHUB_RUN_ID" >"$RUNNER_TEMP/probe"
-          npx --yes "wrangler@$FNET_WRANGLER_VERSION" r2 object put "$FNET_R2_BUCKET/$probe" --file "$RUNNER_TEMP/probe" --remote
-          npx --yes "wrangler@$FNET_WRANGLER_VERSION" r2 object delete "$FNET_R2_BUCKET/$probe" --remote
+          fnet_r2_preflight
 
       # Side effects start here.
       - name: Upload binaries to R2
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: scripts/fnet/publish-binaries.sh "$RUNNER_TEMP/fnet"
 
