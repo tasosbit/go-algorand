@@ -25,6 +25,7 @@ name: FNet build
 #       with "Object Read & Write" on the bucket only
 #   CLOUDFLARE_ACCOUNT_ID                        account that owns the bucket
 #   FNET_SITE_TOKEN                              contents:write on the site repo
+#       (algorandfoundation/fnet.algorand.tech)
 # Optional repo variables: FNET_PUBLISH_BRANCH, FNET_IMAGE, FNET_R2_BUCKET,
 # FNET_SITE_REPO (other defaults are in scripts/fnet/common.sh).
 
@@ -165,7 +166,7 @@ jobs:
       - name: Check out site repo
         uses: actions/checkout@v4
         with:
-          repository: ${{ vars.FNET_SITE_REPO || 'tasosbit/fnet-algorand-green' }}
+          repository: ${{ vars.FNET_SITE_REPO || 'algorandfoundation/fnet.algorand.tech' }}
           token: ${{ secrets.FNET_SITE_TOKEN }}
           path: site
 
