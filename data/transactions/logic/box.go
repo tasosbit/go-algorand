@@ -18,6 +18,7 @@ package logic
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/algorand/go-algorand/data/basics"
 	"github.com/algorand/go-algorand/data/transactions"
@@ -44,6 +45,13 @@ const (
 // the box behaves like family-shared state. An app may always access its own
 // boxes. For another app's box, reads require ForeignBoxReads or FamilyBoxAccess
 // (with the same creator); writes require FamilyBoxAccess and the same creator.
+//
+// FamilyBoxAccess is read at each access, so toggling it during a group moves
+// boxes in and out of this guard: an owner that opts out just before writing its
+// own box skips it, and a frame that touched a box before the owner opted in is
+// never marked as relying on it. Only the family's own code can toggle its own
+// flag, so both are outside the guarantee rather than bugs; see the spec's Family
+// Reentrancy section and TestFamilyBoxReentrancyToggling.
 func (cx *EvalContext) authorizeBoxAccess(ownerAppID basics.AppIndex, operation BoxOperation) error {
 	ownerParams, ownerCreator, err := cx.Ledger.AppParams(ownerAppID)
 	if err != nil {
@@ -486,13 +494,10 @@ func boxResizeImpl(cx *EvalContext, appID basics.AppIndex) error {
 	if err != nil {
 		return err
 	}
-	var resized []byte
-	if size > uint64(len(contents)) {
-		resized = make([]byte, size)
-		copy(resized, contents)
-	} else {
-		resized = contents[:size]
-	}
+	// Always copy, even when shrinking. The ledger retains the slice it is
+	// given, so contents[:size] would keep the entire old box in memory.
+	resized := make([]byte, size)
+	copy(resized, contents)
 	cx.Stack = cx.Stack[:prev]
 	return cx.Ledger.NewBox(appID, name, resized, appAddr)
 }
@@ -577,6 +582,10 @@ func boxPutImpl(cx *EvalContext, appID basics.AppIndex) error {
 	}
 
 	cx.Stack = cx.Stack[:prev]
+
+	// Store a copy. The ledger retains the slice it is given, and value may be
+	// a short slice of a much larger buffer (a box_extract of another box).
+	value = slices.Clone(value)
 
 	if exists {
 		/* the replacement must match existing size */
