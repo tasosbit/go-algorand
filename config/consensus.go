@@ -230,14 +230,20 @@ type ConsensusParams struct {
 	// 0 for no support, otherwise highest version supported
 	LogicSigVersion uint64
 
-	// LogicSigMaxSize is the legacy LogicSig size unit used for the per-LogicSig
-	// args allowance and to compute group size pools and free program-byte
-	// allowance.
+	// LogicSigMaxSize is the legacy per-LogicSig size limit and each transaction's
+	// contribution to the group's size allowance. Before transaction size pricing,
+	// program and argument bytes share one pool; with pricing, each has a separate
+	// allowance of len(group) * LogicSigMaxSize.
 	LogicSigMaxSize uint64
 
 	// MaxAbsoluteLogicSigProgramSize is the absolute maximum size of a LogicSig
 	// program.
 	MaxAbsoluteLogicSigProgramSize uint64
+
+	// MaxAbsoluteLogicSigArgsSize is the absolute maximum total size of the
+	// arguments carried by one LogicSig, including an ls-scheme SaltedKeySig.
+	// It counts decoded argument bytes, excluding encoding overhead.
+	MaxAbsoluteLogicSigArgsSize uint64
 
 	// sum of estimated op cost must be less than this
 	LogicSigMaxCost uint64
@@ -253,6 +259,9 @@ type ConsensusParams struct {
 
 	// EnforceAuthAddrSenderDiff requires that AuthAddr must be empty or different from Sender
 	EnforceAuthAddrSenderDiff bool
+
+	// DisallowFeeSinkSender prohibits FeeSink as Sender for all transaction types.
+	DisallowFeeSinkSender bool
 
 	// application support
 	Application bool
@@ -579,6 +588,10 @@ type ConsensusParams struct {
 	// Heartbeat support
 	Heartbeat bool
 
+	// AllowGroupedHeartbeats lets a heartbeat share a transaction group with
+	// an application call or an asset creation.
+	AllowGroupedHeartbeats bool
+
 	// EnableSha512BlockHash adds an additional SHA-512 hash to the block header.
 	EnableSha512BlockHash bool
 
@@ -603,13 +616,81 @@ type ConsensusParams struct {
 	// expressed in fraction of a basic min fee.
 	PerByteTxnSurcharge basics.Micros
 
+	// EnableSelectF128 changes the sortition algorithm to use a 128-bit software
+	// floating point binomial CDF implementation for committee selection.
+	EnableSelectF128 bool
+
 	// EnablePQSchemeFalcon1024 enables native Falcon-1024 transaction
 	// authorization for the f1 PQ scheme.
 	EnablePQSchemeFalcon1024 bool
 
-	// EnableSelectF128 changes the sortition algorithm to use a 128-bit software
-	// floating point binomial CDF implementation for committee selection.
-	EnableSelectF128 bool
+	// EnableSigSchemeFalcon512 enables native Falcon-512 transaction
+	// authorization for the f5 PQ scheme.
+	EnableSigSchemeFalcon512 bool
+
+	// EnableSigSchemeEd25519 enables Ed25519 transaction authorization for the
+	// ed scheme's salted-address profile.
+	EnableSigSchemeEd25519 bool
+
+	// EnableSigSchemeMLDSA44 enables ML-DSA-44 transaction authorization for
+	// the m4 scheme.
+	EnableSigSchemeMLDSA44 bool
+
+	// EnableSigSchemeMLDSA65 enables ML-DSA-65 transaction authorization for
+	// the m6 scheme.
+	EnableSigSchemeMLDSA65 bool
+
+	// EnableSigSchemeMLDSA87 enables ML-DSA-87 transaction authorization for
+	// the m8 scheme.
+	EnableSigSchemeMLDSA87 bool
+
+	// EnableSigSchemeSecp256k1 enables ECDSA secp256k1 transaction
+	// authorization for the k1 scheme.
+	EnableSigSchemeSecp256k1 bool
+
+	// EnableSigSchemeSecp256r1 enables ECDSA secp256r1 transaction
+	// authorization for the r1 scheme.
+	EnableSigSchemeSecp256r1 bool
+
+	// EnableSigSchemeLogicSig enables transaction authorization by a LogicSig
+	// carried in a SaltedKeySig under the ls scheme, whose address commits to the
+	// program and a salt. Unlike the LogicSig in SignedTxn.Lsig, such an account
+	// can choose an address that is not an Edwards25519 point.
+	EnableSigSchemeLogicSig bool
+
+	// SigCostVersion selects the signature verification budget table.
+	// Zero keeps Falcon-1024's fixed surcharge of two minimum fees.
+	// Later versions charge for signature bytes and verification separately.
+	SigCostVersion uint64
+
+	// PerSigOpBudgetSurcharge is the fraction of a basic min fee charged per
+	// unit of verification budget above one plain Ed25519 signature.
+	// A zero rate leaves the signature byte charge intact.
+	PerSigOpBudgetSurcharge basics.Micros
+
+	// RequireLogicSigArgAccess requires that a LogicSig carry no argument it did
+	// not read: nothing above the highest index it read, and nothing unread
+	// below that index unless it is empty. Args are covered by no signature, and
+	// are part of neither the transaction ID nor the group hash, so without this
+	// rule a third party can append bytes to a transaction in flight, and the
+	// program has no way to detect it. This also enables purchasing argument
+	// bytes beyond the group's allowance through the per-byte surcharge.
+	RequireLogicSigArgAccess bool
+
+	// CloseRequiresBaseMinBalance allows an account to be closed only if its
+	// minimum balance requirement is exactly the base MinBalance. Before this,
+	// closing was guarded by checks of specific resource counters, which
+	// became insufficient once AppSizeUpdates allowed an account to hold MBR
+	// for global state and extra pages of apps it neither created nor opted
+	// into.
+	CloseRequiresBaseMinBalance bool
+
+	// DiscardFailedInnerClearStateDelta empties the EvalDelta of an inner
+	// ClearState call whose ClearStateProgram fails or rejects, as it always
+	// has been for a top-level call. Without it, the inner transaction's
+	// ApplyData keeps the state changes and logs the program noted before
+	// failing, though none of them took effect.
+	DiscardFailedInnerClearStateDelta bool
 }
 
 // ProposerPayoutRules puts several related consensus parameters in one place. The same
@@ -660,6 +741,12 @@ type ProposerPayoutRules struct {
 	// the account address. An online account will be challenged about once
 	// every interval*2^bits rounds.
 	ChallengeBits int
+
+	// SuspendIneligible makes every online account subject to suspension for
+	// absenteeism or a failed challenge, and lets a challenged account
+	// heartbeat without a fee, whether or not it is IncentiveEligible. Without
+	// it, only IncentiveEligible accounts are.
+	SuspendIneligible bool
 }
 
 // BonusPlan describes how the "extra" proposer payouts are to be made.  It
@@ -701,42 +788,19 @@ func (proto ConsensusParams) MinFee() basics.MicroAlgos {
 	return basics.MicroAlgos{Raw: proto.MinTxnFee}
 }
 
-// PQSchemeEnabled returns whether a post-quantum signature scheme is enabled
-// under these consensus parameters.
-func (proto ConsensusParams) PQSchemeEnabled(scheme protocol.PQScheme) bool {
-	switch scheme {
-	case protocol.PQSchemeFalcon1024:
-		return proto.EnablePQSchemeFalcon1024
-	default:
-		return false
-	}
-}
-
-// PQSigEnabled returns whether a post-quantum signature scheme is enabled
-// under these consensus parameters.
-func (proto ConsensusParams) PQSigEnabled() bool {
-	return proto.EnablePQSchemeFalcon1024 // || proto.EnablePQSchemeFalcon512
-}
-
-// PQSchemeFeeContribution is the additional fee factor charged for a transaction
-// authorized with the given PQ scheme, as a fixed-point multiple of the basic
-// min fee (1e6 == one basic min fee). Making it a method (rather than exported
-// constants) leaves room to vary it by proto later without changing call sites.
-func (proto ConsensusParams) PQSchemeFeeContribution(scheme protocol.PQScheme) basics.Micros {
-	switch scheme {
-	case protocol.PQSchemeFalcon1024:
-		return 2e6
-	case protocol.PQSchemeFalcon512:
-		return 1e6 // kept below the Falcon-1024 contribution
-	default:
-		return 0
-	}
-}
-
 // TxnSizePricingEnabled reports whether transactions can exceed size limits by
 // paying a per-byte surcharge.
 func (proto ConsensusParams) TxnSizePricingEnabled() bool {
 	return proto.PerByteTxnSurcharge != 0
+}
+
+// MaxSigCostVersion is the highest signature cost table this node supports.
+const MaxSigCostVersion = 1
+
+// SigCostPricingEnabled reports whether the protocol uses resource-based
+// signature pricing.
+func (proto ConsensusParams) SigCostPricingEnabled() bool {
+	return proto.SigCostVersion != 0
 }
 
 // EffectiveKeyDilution returns the key dilution for this account,
@@ -812,6 +876,7 @@ func checkSetAllocBounds(p ConsensusParams) {
 	checkSetMax(p.MaxAppProgramLen, &bounds.MaxAppProgramLen)
 	checkSetMax((int(p.LogicSigMaxSize) * p.MaxTxGroupSize), &bounds.MaxLogicSigMaxSize)
 	checkSetMax(int(p.MaxAbsoluteLogicSigProgramSize), &bounds.MaxLogicSigMaxSize)
+	checkSetMax(int(p.MaxAbsoluteLogicSigArgsSize), &bounds.MaxLogicSigMaxSize)
 	checkSetMax(p.MaxAbsoluteTxnNoteBytes, &bounds.MaxTxnNoteBytes)
 	checkSetMax(p.MaxTxGroupSize, &bounds.MaxTxGroupSize)
 	// MaxBytesKeyValueLen is max of MaxAppKeyLen and MaxAppBytesValueLen
@@ -1062,6 +1127,7 @@ func initConsensusProtocols() {
 	v18.LogicSigVersion = 1
 	v18.LogicSigMaxSize = 1000
 	v18.MaxAbsoluteLogicSigProgramSize = 1000
+	v18.MaxAbsoluteLogicSigArgsSize = 1000
 	v18.LogicSigMaxCost = 20000
 	v18.LogicSigMsig = true
 	v18.MaxAssetsPerAccount = 1000
@@ -1484,6 +1550,7 @@ func initConsensusProtocols() {
 
 	v40.LogicSigVersion = 11
 	v40.MaxAbsoluteLogicSigProgramSize = 16000
+	v40.MaxAbsoluteLogicSigArgsSize = 16000
 
 	v40.Payouts.Enabled = true
 	v40.Payouts.Percent = 50
@@ -1554,12 +1621,46 @@ func initConsensusProtocols() {
 	// our current max is 250000
 	v41.ApprovedUpgrades[protocol.ConsensusV42] = 208000
 
+	// v43 is a fix-only release, so it keeps v42's LogicSigVersion.
+	v43 := v42
+	v43.ApprovedUpgrades = map[protocol.ConsensusVersion]uint64{}
+
+	v43.CloseRequiresBaseMinBalance = true
+
+	Consensus[protocol.ConsensusV43] = v43
+
+	// v42 can be upgraded to v43, with an update delay of 7d:
+	// 208000 = (7 * 24 * 60 * 60 / 2.9 ballpark round times)
+	// our current max is 250000
+	v42.ApprovedUpgrades[protocol.ConsensusV43] = 208000
+
 	// ConsensusFuture is used to test features that are implemented
 	// but not yet released in a production protocol version.
-	vFuture := v42
+	vFuture := v43
 	vFuture.ApprovedUpgrades = map[protocol.ConsensusVersion]uint64{}
 
 	vFuture.LogicSigVersion = 14 // When moving this to a release, put a new higher LogicSigVersion here
+	vFuture.EnableSigSchemeFalcon512 = true
+	vFuture.EnableSigSchemeEd25519 = true
+	vFuture.RequireLogicSigArgAccess = true
+	vFuture.AllowGroupedHeartbeats = true
+	vFuture.DisallowFeeSinkSender = true
+	vFuture.Payouts.SuspendIneligible = true
+
+	vFuture.EnableSigSchemeLogicSig = true
+	vFuture.DiscardFailedInnerClearStateDelta = true
+
+	vFuture.EnableSigSchemeMLDSA44 = true
+	vFuture.EnableSigSchemeMLDSA65 = true
+	vFuture.EnableSigSchemeMLDSA87 = true
+
+	vFuture.EnableSigSchemeSecp256k1 = true
+	vFuture.EnableSigSchemeSecp256r1 = true
+
+	vFuture.SigCostVersion = 1
+	// The rate at which a LogicSig's min fee buys opcode budget: 1e6 /
+	// LogicSigMaxCost, so 20000 units cost one min fee.
+	vFuture.PerSigOpBudgetSurcharge = 50
 
 	Consensus[protocol.ConsensusFuture] = vFuture
 
@@ -1597,8 +1698,8 @@ func initConsensusProtocols() {
 	// vFnetX are like vAlphaX but for AF's FNet. These are the genesis and
 	// historical protocols for the FNet network; a mainline node needs them to
 	// open the FNet genesis ledger (proto fnet1) and to replay the pre-V40 chain.
-	// The on-chain upgrade path was fnet1->fnet2->fnet3->fnet4->V40, and continues
-	// V41->fnet5.
+	// The on-chain upgrade path was fnet1->fnet2->fnet3->fnet4->V40->V41->fnet5,
+	// continuing to fnet6.
 	vFnet1 := v39
 	vFnet1.ApprovedUpgrades = map[protocol.ConsensusVersion]uint64{}
 	vFnet1.LogicSigVersion = 11 // When moving this to a release, put a new higher LogicSigVersion here
@@ -1636,10 +1737,7 @@ func initConsensusProtocols() {
 
 	vFnet4.ApprovedUpgrades[protocol.ConsensusV40] = 10000
 
-	// vFnet5 is the protocol AF's FNet runs. It has the same parameters as v42,
-	// but it extends v41 and restates the v42 changes rather than deriving from
-	// v42, so that fnet5 stays pinned to the values FNet runs with even if v42
-	// is later amended.
+	// vFnet5 was the v42 preview on FNet
 	vFnet5 := v41
 	vFnet5.ApprovedUpgrades = map[protocol.ConsensusVersion]uint64{}
 
@@ -1661,6 +1759,38 @@ func initConsensusProtocols() {
 	// MinUpgradeWaitRounds, which ApplyShorterUpgradeRoundsForDevNetworks keeps
 	// in place for the fnet network.
 	v41.ApprovedUpgrades[protocol.ConsensusVFnet5] = 10000
+
+	// vFnet6 is the vFuture preview on FNet
+	vFnet6 := v43
+	vFnet6.ApprovedUpgrades = map[protocol.ConsensusVersion]uint64{}
+
+	vFnet6.LogicSigVersion = 14
+	vFnet6.EnableSigSchemeFalcon512 = true
+	vFnet6.EnableSigSchemeEd25519 = true
+	vFnet6.RequireLogicSigArgAccess = true
+	vFnet6.AllowGroupedHeartbeats = true
+	vFnet6.DisallowFeeSinkSender = true
+	vFnet6.Payouts.SuspendIneligible = true
+
+	vFnet6.EnableSigSchemeLogicSig = true
+	vFnet6.DiscardFailedInnerClearStateDelta = true
+
+	vFnet6.EnableSigSchemeMLDSA44 = true
+	vFnet6.EnableSigSchemeMLDSA65 = true
+	vFnet6.EnableSigSchemeMLDSA87 = true
+
+	vFnet6.EnableSigSchemeSecp256k1 = true
+	vFnet6.EnableSigSchemeSecp256r1 = true
+
+	vFnet6.SigCostVersion = 1
+	vFnet6.PerSigOpBudgetSurcharge = 50
+
+	Consensus[protocol.ConsensusVFnet6] = vFnet6
+
+	// fnet5 can be upgraded to fnet6. As with the other FNet protocols the delay
+	// is MinUpgradeWaitRounds, which ApplyShorterUpgradeRoundsForDevNetworks
+	// applies on the fnet network.
+	vFnet5.ApprovedUpgrades[protocol.ConsensusVFnet6] = 10000
 }
 
 // Global defines global Algorand protocol parameters which should not be overridden.

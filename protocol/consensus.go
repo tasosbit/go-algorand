@@ -232,7 +232,13 @@ const ConsensusV41 = ConsensusVersion(
 // ConsensusV42 enables app size updates, Falcon1024 post-quantum signatures,
 // load tracking, a per-byte transaction surcharge, and TEAL v13.
 const ConsensusV42 = ConsensusVersion(
-	"https://github.com/algorandfoundation/specs/tree/TODO-REPLACE-BEFORE-RELEASE-v42",
+	"https://github.com/algorandfoundation/specs/tree/268b63433a907455d439995bf916f6b296018f4f",
+)
+
+// ConsensusV43 prevents closing an account whose minimum balance requirement
+// exceeds the base, such as an app's size sponsor.
+const ConsensusV43 = ConsensusVersion(
+	"https://github.com/algorandfoundation/specs/tree/73c43b4a9699390884c51e2a9598d49e28373d10",
 )
 
 // ConsensusFuture is a protocol that should not appear in any production
@@ -275,9 +281,12 @@ const ConsensusVFnet3 = ConsensusVersion("fnet3")
 const ConsensusVFnet4 = ConsensusVersion("fnet4")
 
 // ConsensusVFnet5 is the protocol AF's FNet runs, with the same parameters as
-// ConsensusV42. It extends ConsensusV41 and restates the v42 changes rather than
-// deriving from v42, so that fnet5 remains pinned to the values FNet runs with.
+// ConsensusV42
 const ConsensusVFnet5 = ConsensusVersion("fnet5")
+
+// ConsensusVFnet6 is the vFuture preview on AF's FNet, with the parameters
+// ConsensusFuture has on top of ConsensusV43, including TEAL v14.
+const ConsensusVFnet6 = ConsensusVersion("fnet6")
 
 // !!! ********************* !!!
 // !!! *** Please update ConsensusCurrentVersion when adding new protocol versions *** !!!
@@ -285,7 +294,7 @@ const ConsensusVFnet5 = ConsensusVersion("fnet5")
 
 // ConsensusCurrentVersion is the latest version and should be used
 // when a specific version is not provided.
-const ConsensusCurrentVersion = ConsensusV42
+const ConsensusCurrentVersion = ConsensusV43
 
 // Error is used to indicate that an unsupported protocol has been detected.
 type Error ConsensusVersion

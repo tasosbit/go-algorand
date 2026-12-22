@@ -643,6 +643,10 @@ func asmPushBytes(ops *OpStream, spec *OpSpec, mnemonic token, args []token) *so
 	if len(args) != consumed {
 		return args[consumed].errorf("%s with extraneous argument", mnemonic.str)
 	}
+	if len(val) > maxStringSize {
+		return args[0].errorf("%s value is too big (%d bytes, limit %d)",
+			mnemonic.str, len(val), maxStringSize)
+	}
 	ops.pending.WriteByte(spec.Opcode)
 	var scratch [binary.MaxVarintLen64]byte
 	vlen := binary.PutUvarint(scratch[:], uint64(len(val)))
@@ -849,6 +853,10 @@ func asmByte(ops *OpStream, spec *OpSpec, mnemonic token, args []token) *sourceE
 	if len(args) != consumed {
 		return args[consumed].errorf("%s with extraneous argument", spec.Name)
 	}
+	if len(val) > maxStringSize {
+		return args[0].errorf("%s value is too big (%d bytes, limit %d)",
+			spec.Name, len(val), maxStringSize)
+	}
 	err = ops.byteLiteral(val)
 	if err != nil {
 		return args[0].error(err)
@@ -929,6 +937,10 @@ func asmByteImmArgs(ops *OpStream, spec *OpSpec, args []token) ([][]byte, *sourc
 			// parseBinaryArgs would have to return a useful consumed value even
 			// in the face of errors.  Hard.
 			return nil, rest[0].errorf("%s %w", spec.Name, err)
+		}
+		if len(val) > maxStringSize {
+			return nil, rest[0].errorf("%s arg %d is too big (%d bytes, limit %d)",
+				spec.Name, len(bvals), len(val), maxStringSize)
 		}
 		bvals = append(bvals, val)
 		rest = rest[consumed:]
@@ -1517,6 +1529,38 @@ func typeByteMath(resultSize uint64) refineFunc {
 	}
 }
 
+// typeFalconVerify pins the public key argument to the length required by the
+// named config, restoring the assembly-time check that falcon_verify had before
+// it became configurable.
+func typeFalconVerify(pgm *ProgramKnowledge, args []token) (StackTypes, StackTypes, error) {
+	if len(args) != 1 {
+		return nil, nil, nil
+	}
+	fs, ok := falconConfigSpecByName[args[0].str]
+	if !ok {
+		return nil, nil, nil
+	}
+	return StackTypes{StackBytes, StackBytes, NewStackType(avmBytes, static(uint64(fs.pubKeyLen)))}, nil, nil
+}
+
+// typeMLDSAVerify pins the signature and public key arguments to the lengths
+// required by the named parameter set, and bounds the context length.
+func typeMLDSAVerify(pgm *ProgramKnowledge, args []token) (StackTypes, StackTypes, error) {
+	if len(args) != 1 {
+		return nil, nil, nil
+	}
+	fs, ok := mldsaConfigSpecByName[args[0].str]
+	if !ok {
+		return nil, nil, nil
+	}
+	return StackTypes{
+		StackBytes,
+		NewStackType(avmBytes, static(uint64(fs.params.SignatureSize()))),
+		NewStackType(avmBytes, static(uint64(fs.params.PublicKeySize()))),
+		NewStackType(avmBytes, bound(0, mldsaMaxContextSize)),
+	}, nil, nil
+}
+
 func typeTxField(pgm *ProgramKnowledge, args []token) (StackTypes, StackTypes, error) {
 	if len(args) != 1 {
 		return nil, nil, nil
@@ -1775,10 +1819,10 @@ func unknownOpcodeComplaint(name string, v uint64) (OpSpec, error) {
 			last = i
 		}
 	}
-	if first > int(v) {
+	if first != -1 && uint64(first) > v {
 		return standin, fmt.Errorf("%s opcode was introduced in v%d", name, first)
 	}
-	if last != -1 && last < int(v) {
+	if last != -1 && uint64(last) < v {
 		return standin, fmt.Errorf("%s opcode was removed in v%d", name, last+1)
 	}
 	return OpSpec{}, fmt.Errorf("unknown opcode: %s", name)
@@ -3084,13 +3128,16 @@ func disassemble(dis *disassembleState, spec *OpSpec) (string, error) {
 			}
 
 			pc++
-		case immLabel:
+		case immLabel, immVarintLabel:
 			var offset int
 			var offsetLen int
-			if spec.Version >= varintBranchVersion {
+			if imm.kind == immVarintLabel {
 				v, bytesRead := binary.Varint(dis.program[pc:])
 				if bytesRead <= 0 {
 					return "", fmt.Errorf("could not decode label for %s", spec.Name)
+				}
+				if v > int64(len(dis.program)) || v < -int64(len(dis.program)) {
+					return "", fmt.Errorf("branch offset %d outside of program for %s", v, spec.Name)
 				}
 				offset = int(v)
 				offsetLen = bytesRead
@@ -3103,7 +3150,7 @@ func disassemble(dis *disassembleState, spec *OpSpec) (string, error) {
 				offsetLen = 2
 			}
 			target := offset + pc + offsetLen
-			if spec.Version >= varintBranchVersion && offset < 0 {
+			if imm.kind == immVarintLabel && offset < 0 {
 				target = pc - 1 + offset // back-jump from instruction start
 			}
 			var label string
@@ -3277,18 +3324,16 @@ func parseByteImmArgs(program []byte, pos int) (bytec [][]byte, nextpc int, err 
 			err = fmt.Errorf("could not decode []byte const[%d] at pc=%d", i, pos)
 			return
 		}
+		// pos <= len(program) is guaranteed: Uvarint reports bytesUsed > 0
+		// only when the varint terminated inside the slice.
 		pos += bytesUsed
-		if pos >= len(program) {
-			err = errShortByteImmArgs
-			return
-		}
 		end := uint64(pos) + itemLen
 		if end > uint64(len(program)) || end < uint64(pos) {
 			err = errShortByteImmArgs
 			return
 		}
-		bytec[i] = program[pos : pos+int(itemLen)]
-		pos += int(itemLen)
+		bytec[i] = program[pos:end]
+		pos = int(end)
 	}
 	nextpc = pos
 	return
@@ -3296,7 +3341,7 @@ func parseByteImmArgs(program []byte, pos int) (bytec [][]byte, nextpc int, err 
 
 func checkByteImmArgs(cx *EvalContext) error {
 	var err error
-	_, cx.nextpc, err = parseByteImmArgs(cx.program, cx.pc+1)
+	_, cx.nextpc, err = cx.byteImmArgs()
 	return err
 }
 

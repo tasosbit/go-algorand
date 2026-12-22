@@ -387,6 +387,18 @@ func TestLocal_ConfigLatestVersion(t *testing.T) {
 	a.Equal(getLatestConfigVersion(), defaultLocal.Version)
 }
 
+func TestUnsupportedSigCostVersion(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	dir := t.TempDir()
+	params := Consensus[protocol.ConsensusFuture]
+	params.SigCostVersion = MaxSigCostVersion + 1
+	require.NoError(t, SaveConfigurableConsensus(dir, ConsensusProtocols{"custom": params}))
+	_, err := PreloadConfigurableConsensusProtocols(dir)
+	require.ErrorContains(t, err, "protocol custom: unsupported SigCostVersion")
+}
+
 func TestConsensusUpgrades(t *testing.T) {
 	partitiontest.PartitionTest(t)
 
@@ -1038,6 +1050,35 @@ func TestEnsureAndResolveGenesisDirs_migrateSPErr(t *testing.T) {
 	require.FileExists(t, filepath.Join(coldDir, "stateproof.sqlite-wal"))
 	require.NoFileExists(t, filepath.Join(hotDir, "stateproof.sqlite"))
 	require.FileExists(t, filepath.Join(hotDir, "stateproof.sqlite-wal"))
+}
+
+// TestEnsureAndResolveGenesisDirs_migrateRestart confirms that once the crash and stateproof DB files
+// live in HotDataDir (and not in ColdDataDir), resolving again succeeds, as on a node restart.
+func TestEnsureAndResolveGenesisDirs_migrateRestart(t *testing.T) {
+	partitiontest.PartitionTest(t)
+
+	cfg := GetDefaultLocal()
+	testDirectory := t.TempDir()
+	cfg.HotDataDir = filepath.Join(testDirectory, "hot")
+	cfg.ColdDataDir = filepath.Join(testDirectory, "cold")
+	coldDir := filepath.Join(cfg.ColdDataDir, "myGenesisID")
+	hotDir := filepath.Join(cfg.HotDataDir, "myGenesisID")
+	err := os.MkdirAll(coldDir, 0755)
+	require.NoError(t, err)
+	err = os.MkdirAll(hotDir, 0755)
+	require.NoError(t, err)
+	// put crash.sqlite and stateproof.sqlite files in the HotDataDir only
+	err = os.WriteFile(filepath.Join(hotDir, "crash.sqlite"), []byte("test"), 0644)
+	require.NoError(t, err)
+	err = os.WriteFile(filepath.Join(hotDir, "stateproof.sqlite"), []byte("test"), 0644)
+	require.NoError(t, err)
+	// Resolve
+	paths, err := cfg.EnsureAndResolveGenesisDirs(testDirectory, "myGenesisID", tLogger{t: t})
+	require.NoError(t, err)
+	require.Equal(t, hotDir, paths.CrashGenesisDir)
+	require.Equal(t, hotDir, paths.StateproofGenesisDir)
+	require.FileExists(t, filepath.Join(hotDir, "crash.sqlite"))
+	require.FileExists(t, filepath.Join(hotDir, "stateproof.sqlite"))
 }
 
 // TestEnsureAndResolveGenesisDirsError confirms that if a path can't be created, an error is returned

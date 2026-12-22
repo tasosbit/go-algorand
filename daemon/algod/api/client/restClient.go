@@ -104,13 +104,15 @@ func MakeRestClient(url url.URL, apiToken string) RestClient {
 // The function allows only characters in the range of [32..126], which excludes all the
 // control character, new lines, deletion, etc. All the alpha numeric and punctuation characters
 // are included in this range.
-func filterASCII(unfilteredString string) (filteredString string) {
-	for i, r := range unfilteredString {
-		if int(r) >= 0x20 && int(r) <= 0x7e {
-			filteredString += string(unfilteredString[i])
+func filterASCII(unfilteredString string) string {
+	// strings.Map is linear in the input, and returns a clean input without
+	// copying it.
+	return strings.Map(func(r rune) rune {
+		if r >= 0x20 && r <= 0x7e {
+			return r
 		}
-	}
-	return
+		return -1
+	}, unfilteredString)
 }
 
 // extractError checks if the response signifies an error (for now, StatusCode != 200 or StatusCode != 201).
@@ -275,6 +277,12 @@ func (client RestClient) getRaw(response RawResponse, path string, request any) 
 // response must be a pointer to an object as post writes the response there.
 func (client RestClient) post(response any, path string, params any, body any, expectNoContent bool) error {
 	return client.submitForm(response, path, params, body, "POST", true /* encodeJSON */, true /* decodeJSON */, expectNoContent)
+}
+
+// GetPeers retrieves the node's peers.
+func (client RestClient) GetPeers() (response model.GetPeersResponse, err error) {
+	err = client.get(&response, "/v2/node/peers", nil)
+	return
 }
 
 // Status retrieves the StatusResponse from the running node
@@ -702,7 +710,7 @@ func (client RestClient) EncodedBlockCert(round basics.Round) (blockCert rpcs.En
 // Shutdown requests the node to shut itself down
 func (client RestClient) Shutdown() (err error) {
 	response := 1
-	err = client.post(&response, "/v2/shutdown", nil, nil, false)
+	err = client.post(&response, "/v2/node/shutdown", nil, nil, false)
 	return
 }
 

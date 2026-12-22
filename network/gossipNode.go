@@ -58,6 +58,20 @@ const (
 	PeersPhonebookRelays PeerOption = iota
 	// PeersPhonebookArchivalNodes specifies all archival nodes (relay or p2p)
 	PeersPhonebookArchivalNodes PeerOption = iota
+	// PeersTransportConnectionsOut specifies all transport-level connections dialed
+	// by this node, regardless of the gossip protocol state. For the WebsocketNetwork
+	// this is every connected outgoing peer; for the libp2p-based P2PNetwork it is
+	// every outgoing libp2p connection, including peers that do not run the websocket
+	// gossip protocol (e.g. pubsub- or DHT-only peers). Peers are returned as proxy
+	// values implementing PeerConnectionInfo.
+	PeersTransportConnectionsOut PeerOption = iota
+	// PeersTransportConnectionsIn specifies all transport-level connections dialed
+	// by the remote peer, regardless of the gossip protocol state. For the
+	// WebsocketNetwork this is every connected incoming peer; for the libp2p-based
+	// P2PNetwork it is every incoming libp2p connection, including peers that do not
+	// run the websocket gossip protocol (e.g. pubsub- or DHT-only peers). Peers are
+	// returned as proxy values implementing PeerConnectionInfo.
+	PeersTransportConnectionsIn PeerOption = iota
 )
 
 func (po PeerOption) String() string {
@@ -70,10 +84,44 @@ func (po PeerOption) String() string {
 		return "PhonebookRelays"
 	case PeersPhonebookArchivalNodes:
 		return "PhonebookArchivalNodes"
+	case PeersTransportConnectionsOut:
+		return "TransportConnectionsOut"
+	case PeersTransportConnectionsIn:
+		return "TransportConnectionsIn"
 	default:
 		return "Unknown PeerOption"
 	}
 }
+
+// PeerNetworkType describes the transport protocol of a peer connection.
+//
+//msgp:ignore PeerNetworkType
+type PeerNetworkType string
+
+const (
+	// PeerNetworkTypeWebsocket is a peer connected over a websocket connection
+	PeerNetworkTypeWebsocket PeerNetworkType = "ws"
+	// PeerNetworkTypeLibP2P is a peer connected over a libp2p connection
+	PeerNetworkTypeLibP2P PeerNetworkType = "p2p"
+)
+
+// PeerConnectionInfo is implemented by connected peers that can report the
+// remote address and transport type of their connection.
+type PeerConnectionInfo interface {
+	GetAddress() string
+	GetNetworkType() PeerNetworkType
+}
+
+// transportPeer is a proxy for a transport-level connection to a remote peer,
+// which is not necessarily running the gossip protocol. It is returned by
+// GetPeers for the PeersTransportConnectionsIn/Out options.
+type transportPeer struct {
+	addr        string
+	networkType PeerNetworkType
+}
+
+func (p transportPeer) GetAddress() string              { return p.addr }
+func (p transportPeer) GetNetworkType() PeerNetworkType { return p.networkType }
 
 // GossipNode represents a node in the gossip network
 type GossipNode interface {
@@ -83,7 +131,7 @@ type GossipNode interface {
 	Disconnect(badnode DisconnectablePeer)
 	DisconnectPeers() // only used by testing
 
-	// RegisterHTTPHandler and RegisterHTTPHandlerFunc: path accepts gorilla/mux path annotations
+	// RegisterHTTPHandler and RegisterHTTPHandlerFunc: path accepts http.ServeMux patterns
 	RegisterHTTPHandler(path string, handler http.Handler)
 	RegisterHTTPHandlerFunc(path string, handler func(http.ResponseWriter, *http.Request))
 
@@ -155,7 +203,8 @@ type IncomingMessage struct {
 
 	// Outgoing indicates whether this was received on an outgoing (trusted) connection.
 	// Added to let knowing transaction handler's rate limiters more details about the peer.
-	// Set only for ws net peers since p2p network does not really have trusted outgoing connections.
+	// P2PNetwork sets it only for pubsub messages from a peer it dialed whose peer ID is in the configured
+	// phonebook or the DNS bootstrap records, since it also dials peers discovered through the DHT.
 	Outgoing bool
 
 	// processing is a channel that is used by messageHandlerThread

@@ -25,7 +25,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -47,6 +46,7 @@ import (
 type mockUnicastPeer struct {
 	responseTopics network.Topics
 	outMsg         network.OutgoingMessage
+	routingAddr    []byte
 }
 
 func (mup *mockUnicastPeer) GetAddress() string {
@@ -71,7 +71,7 @@ func (mup *mockUnicastPeer) GetNetwork() network.GossipNode {
 }
 
 func (mup *mockUnicastPeer) RoutingAddr() []byte {
-	panic("not implemented")
+	return mup.routingAddr
 }
 
 // TestHandleCatchupReqNegative covers the error reporting in handleCatchupReq
@@ -240,6 +240,14 @@ func TestBlockServiceShutdown(t *testing.T) {
 	<-requestDone
 }
 
+// setMemoryUsed overrides the block service memory accounting, so that tests can
+// drive the service in and out of its over-capacity state deterministically.
+func (bs *BlockService) setMemoryUsed(used uint64) {
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	bs.memoryUsed = used
+}
+
 // TestRedirectOnFullCapacity tests the case when the block service
 // fallback to another because its memory use is at capacity
 func TestRedirectOnFullCapacity(t *testing.T) {
@@ -296,74 +304,52 @@ func TestRedirectOnFullCapacity(t *testing.T) {
 	parsedURL, err := addr.ParseHostOrURL(nodeA.rootURL())
 	require.NoError(t, err)
 
-	client := http.Client{}
-
 	parsedURL.Path = FormatBlockQuery(uint64(2), parsedURL.Path, net1)
 	parsedURL.Path = strings.Replace(parsedURL.Path, "{genesisID}", "test-genesis-ID", 1)
 	blockURL := parsedURL.String()
-	request, err := http.NewRequest("GET", blockURL, nil)
-	require.NoError(t, err)
-	network.SetUserAgentHeader(request.Header)
 
-	var responses1, responses2, responses3, responses4 *http.Response
-	var blk bookkeeping.Block
-	var l2Failed bool
-	xDone := 1000
-	// Keep on sending 4 simultaneous requests to the first node, to force it to redirect to node 2
-	// then check the timestamp from the block header to confirm the redirection took place
-	var x int
-forloop:
-	for ; x < xDone; x++ {
-		wg := sync.WaitGroup{}
-		wg.Add(4)
-		go func() {
-			defer wg.Done()
-			responses1, _ = client.Do(request)
-		}()
-		go func() {
-			defer wg.Done()
-			responses2, _ = client.Do(request)
-		}()
-		go func() {
-			defer wg.Done()
-			responses3, _ = client.Do(request)
-		}()
-		go func() {
-			defer wg.Done()
-			responses4, _ = client.Do(request)
-		}()
-
-		wg.Wait()
-		responses := [4]*http.Response{responses1, responses2, responses3, responses4}
-		for p := 0; p < 4; p++ {
-			if responses[p] == nil {
-				continue
-			}
-			if responses[p].StatusCode == http.StatusServiceUnavailable {
-				l2Failed = true
-				require.Equal(t, "3", responses[p].Header["Retry-After"][0])
-				continue
-			}
-			// parse the block to get the header timestamp which is needed to know which node served the block
-			require.Equal(t, http.StatusOK, responses[p].StatusCode)
-			bodyData, err := io.ReadAll(responses[p].Body)
-			require.NoError(t, err)
-			require.NotEqual(t, 0, len(bodyData))
-			var blkCert PreEncodedBlockCert
-			err = protocol.DecodeReflect(bodyData, &blkCert)
-			require.NoError(t, err)
-			err = protocol.Decode(blkCert.Block, &blk)
-			require.NoError(t, err)
-			if blk.TimeStamp == l2Block2Ts && l2Failed {
-				break forloop
-			}
-		}
+	client := http.Client{}
+	getBlock := func() *http.Response {
+		t.Helper()
+		request, err := http.NewRequest("GET", blockURL, nil)
+		require.NoError(t, err)
+		network.SetUserAgentHeader(request.Header)
+		response, err := client.Do(request)
+		require.NoError(t, err)
+		t.Cleanup(func() { response.Body.Close() })
+		return response
 	}
-	require.Less(t, x, xDone)
+
+	// Both the redirect and the retry-after paths trigger off memoryUsed exceeding
+	// memoryCap, which rawBlockBytes checks before serving a block. Set that state
+	// directly instead of racing concurrent requests for it.
+
+	// Both nodes are over capacity: nodeA redirects to nodeB, and nodeB, having no
+	// fallback endpoint of its own, has to answer with retry-after. Neither node
+	// serves a block here, so neither one touches its own memory accounting.
+	bs1.setMemoryUsed(bs1.memoryCap + 1)
+	bs2.setMemoryUsed(bs2.memoryCap + 1)
+
+	response := getBlock()
+	require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
+	require.Equal(t, blockResponseRetryAfter, response.Header.Get("Retry-After"))
+
+	// nodeA is still over capacity but nodeB now has room, so the redirected
+	// request gets served out of ledger2.
+	bs2.setMemoryUsed(0)
+
+	response = getBlock()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	bodyData, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.NotEqual(t, 0, len(bodyData))
+	// parse the block to get the header timestamp, which tells us which node served it
+	var blkCert PreEncodedBlockCert
+	require.NoError(t, protocol.Decode(bodyData, &blkCert))
+	var blk bookkeeping.Block
+	require.NoError(t, protocol.Decode(blkCert.Block, &blk))
 	// check if redirection happened
-	require.Equal(t, blk.TimeStamp, l2Block2Ts)
-	// check if node 2 was also overwhelmed and responded with retry-after, since it cannod redirect
-	require.True(t, l2Failed)
+	require.Equal(t, l2Block2Ts, blk.TimeStamp)
 
 	// First node redirects, does not return retry
 	require.True(t, strings.Contains(logBuffer1.String(), "redirectRequest: redirected block request to"))
@@ -432,6 +418,87 @@ func TestWsBlockLimiting(t *testing.T) {
 	require.Nil(t, peer.outMsg.OnRelease)
 	callback()
 	require.Zero(t, bs1.wsMemoryUsed.Load())
+}
+
+// TestCatchupReqsServesHostsInTurn checks that while one host keeps catchupReqs full, a request
+// from another host is queued and taken within one turn, and that the requests dropped to make
+// room are counted.
+func TestCatchupReqsServesHostsInTurn(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	cfg := config.GetDefaultLocal()
+	// the block service is not started, so nothing takes requests from catchupReqs
+	bs := MakeBlockService(logging.TestingLog(t), cfg, nil, &httpTestPeerSource{}, "test-genesis-ID")
+	queueLen := int(cfg.CatchupParallelBlocks * blockServerCatchupRequestBufferSize)
+
+	busy := &mockUnicastPeer{routingAddr: []byte{192, 0, 2, 1}}
+	other := &mockUnicastPeer{routingAddr: []byte{192, 0, 2, 2}}
+	droppedBefore := wsBlockRequestsQueueDroppedCounter.GetUint64Value()
+	for range 2 * queueLen {
+		bs.processIncomingMessage(network.IncomingMessage{Sender: busy, Tag: protocol.UniEnsBlockReqTag})
+	}
+	bs.processIncomingMessage(network.IncomingMessage{Sender: other, Tag: protocol.UniEnsBlockReqTag})
+	// other tests in the package may add to the counter at the same time
+	require.GreaterOrEqual(t, wsBlockRequestsQueueDroppedCounter.GetUint64Value()-droppedBefore, uint64(queueLen+1))
+
+	var senders []network.DisconnectableAddressablePeer
+	for range 2 {
+		reqMsg, ok := bs.catchupReqs.Take()
+		require.True(t, ok)
+		senders = append(senders, reqMsg.Sender)
+	}
+	require.Contains(t, senders, network.DisconnectableAddressablePeer(other))
+}
+
+// TestHTTPBlockMemoryPerHost checks that rawBlockBytes refuses a host whose charge is over
+// hostMemoryCap while it serves other hosts, that ServeBlockPath answers that host with 503 and
+// releases the charge of a response it has written, and how httpRequestHost groups addresses.
+func TestHTTPBlockMemoryPerHost(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	ledger := makeLedger(t, "l1")
+	defer ledger.Close()
+	addBlock(t, ledger)
+	blk, err := RawBlockBytes(ledger, 1)
+	require.NoError(t, err)
+	blockSize := uint64(len(blk))
+
+	bs := MakeBlockService(logging.TestingLog(t), config.GetDefaultLocal(), ledger, &httpTestPeerSource{}, "test-genesis-ID")
+	bs.memoryCap = 100 * blockSize
+	bs.hostMemoryCap = 2 * blockSize
+
+	// like memoryUsed, a host's charge may go over its cap by the response that crosses it
+	for range 3 {
+		_, err = bs.rawBlockBytes(1, "192.0.2.1")
+		require.NoError(t, err)
+	}
+	var capErr errMemoryAtCapacity
+	_, err = bs.rawBlockBytes(1, "192.0.2.1")
+	require.ErrorAs(t, err, &capErr)
+	_, err = bs.rawBlockBytes(1, "192.0.2.2")
+	require.NoError(t, err)
+
+	serve := func(remoteAddr string) int {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = remoteAddr
+		r.SetPathValue("genesisID", "test-genesis-ID")
+		r.SetPathValue("round", "1")
+		w := httptest.NewRecorder()
+		bs.ServeBlockPath(w, r)
+		return w.Code
+	}
+	require.Equal(t, http.StatusServiceUnavailable, serve("192.0.2.1:4160"))
+	require.Equal(t, http.StatusOK, serve("192.0.2.3:4160"))
+	require.NotContains(t, bs.memoryUsedByHost, "192.0.2.3")
+
+	hostOf := func(remoteAddr string) string { return httpRequestHost(&http.Request{RemoteAddr: remoteAddr}) }
+	require.Equal(t, "2001:db8::", hostOf("[2001:db8::1]:4160"))
+	require.Equal(t, "2001:db8::", hostOf("[2001:db8::2:1]:4160"))
+	require.Equal(t, "2001:db8:0:1::", hostOf("[2001:db8:0:1::1]:4160"))
+	require.Equal(t, "192.0.2.1", hostOf("[::ffff:192.0.2.1]:4160"))
+	require.Equal(t, "QmPeerID", hostOf("QmPeerID"))
 }
 
 // TestRedirectExceptions tests exception cases:

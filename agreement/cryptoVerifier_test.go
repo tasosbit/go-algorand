@@ -19,7 +19,9 @@ package agreement
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -410,4 +412,397 @@ func TestCryptoVerifierVerificationErrs(t *testing.T) {
 	require.Equal(t, context.Canceled, voteResponse.err)
 	require.True(t, voteResponse.cancelled)
 	require.Equal(t, uint64(14), voteResponse.index)
+}
+
+// Bundle admission must not let unauthenticated periods cancel other work or
+// allocate an entry for every distinct period. Exercise VerifyBundle itself,
+// draining its input synchronously so the checks do not depend on scheduling.
+func TestCryptoVerifierBundleContextIsolation(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	for _, bundleStep := range []step{soft, next, cert} {
+		t.Run(fmt.Sprint(bundleStep), func(t *testing.T) {
+			c := &poolCryptoVerifier{
+				proposalContexts: makePendingRequestsContext(),
+				bundles:          bundleChanPair{in: make(chan cryptoBundleRequest, 1)},
+			}
+			const rnd, per = 10, 7
+			voteCtx := c.proposalContexts.addVote(cryptoVoteRequest{Round: rnd, Period: per})
+			payloadCtx := c.proposalContexts.addProposal(cryptoProposalRequest{Round: rnd, Period: per})
+			pinnedCtx := c.proposalContexts.addProposal(cryptoProposalRequest{Round: rnd, Pinned: true})
+			defer c.proposalContexts[rnd].cancel()
+
+			var bundleCtx context.Context
+			for _, future := range []period{per + 3, 1000, 999, 998, math.MaxUint64, math.MaxUint64 - 1} {
+				ub := unauthenticatedBundle{Round: rnd, Period: future, Step: bundleStep}
+				if future%2 == 0 {
+					// Nonempty bundles with invalid authenticators have the same
+					// context effects as empty bundles before verification.
+					ub.Votes = []voteAuthenticator{{}}
+				}
+				require.NoError(t, bundleFresh(freshnessData{PlayerRound: rnd, PlayerPeriod: per}, ub))
+				c.VerifyBundle(context.Background(), cryptoBundleRequest{
+					message: message{Tag: protocol.VoteBundleTag, UnauthenticatedBundle: ub},
+					Round:   rnd,
+				})
+				request := <-c.bundles.in
+				require.NoError(t, voteCtx.Err(), "bundle cancelled an honest vote")
+				require.NoError(t, payloadCtx.Err(), "bundle cancelled an honest payload")
+				require.NoError(t, pinnedCtx.Err(), "bundle cancelled a pinned payload")
+				require.NoError(t, request.ctx.Err())
+				if bundleCtx == nil {
+					bundleCtx = request.ctx
+				} else {
+					require.Same(t, bundleCtx, request.ctx, "bundle periods must share a context")
+				}
+				require.Len(t, c.proposalContexts, 1)
+				require.Len(t, c.proposalContexts[rnd].periods, 3, "one period, one pinned payload, and one bundle context")
+			}
+
+			// Legitimate period progress still cancels obsolete ordinary work,
+			// while bundles and pinned payloads survive until round cleanup.
+			c.proposalContexts.clearStaleContexts(rnd, per+3, false, false)
+			require.ErrorIs(t, voteCtx.Err(), context.Canceled)
+			require.ErrorIs(t, payloadCtx.Err(), context.Canceled)
+			require.NoError(t, pinnedCtx.Err())
+			require.NoError(t, bundleCtx.Err())
+			c.proposalContexts.clearStaleContexts(rnd+1, 0, false, false)
+			require.NoError(t, bundleCtx.Err())
+			c.proposalContexts.clearStaleContexts(rnd+2, 0, false, false)
+			require.ErrorIs(t, bundleCtx.Err(), context.Canceled)
+			require.ErrorIs(t, pinnedCtx.Err(), context.Canceled)
+			require.Empty(t, c.proposalContexts)
+		})
+	}
+}
+
+func TestCryptoVerifierBundleContextBound(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	c := &poolCryptoVerifier{
+		proposalContexts: makePendingRequestsContext(),
+		bundles:          bundleChanPair{in: make(chan cryptoBundleRequest, 1)},
+	}
+	const rnd = 10
+	defer func() { c.proposalContexts[rnd].cancel() }()
+	for future := period(1000); future > 900; future-- {
+		ub := unauthenticatedBundle{Round: rnd, Period: future, Step: soft}
+		c.VerifyBundle(context.Background(), cryptoBundleRequest{
+			message: message{Tag: protocol.VoteBundleTag, UnauthenticatedBundle: ub},
+			Round:   rnd,
+		})
+		<-c.bundles.in
+		require.Len(t, c.proposalContexts, 1)
+		require.Len(t, c.proposalContexts[rnd].periods, 1, "bundle contexts grew with unauthenticated periods")
+	}
+}
+
+// Bundle admission alone must collect old round contexts; cleanup must not
+// depend on a vote or payload request arriving first.
+func TestCryptoVerifierBundleContextCleanupByRound(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	c := &poolCryptoVerifier{
+		proposalContexts: makePendingRequestsContext(),
+		bundles:          bundleChanPair{in: make(chan cryptoBundleRequest, 1)},
+	}
+	t.Cleanup(func() {
+		for _, roundCtx := range c.proposalContexts {
+			roundCtx.cancel()
+		}
+	})
+
+	verifyBundle := func(r round) context.Context {
+		t.Helper()
+		ub := unauthenticatedBundle{Round: r, Period: 1000, Step: soft}
+		require.NoError(t, bundleFresh(freshnessData{PlayerRound: r}, ub))
+		c.VerifyBundle(context.Background(), cryptoBundleRequest{
+			message: message{Tag: protocol.VoteBundleTag, UnauthenticatedBundle: ub},
+			Round:   r,
+		})
+		request := <-c.bundles.in
+		require.NoError(t, request.ctx.Err())
+		return request.ctx
+	}
+
+	const rnd round = 10
+	firstCtx := verifyBundle(rnd)
+	nextCtx := verifyBundle(rnd + 1)
+	require.NoError(t, firstCtx.Err(), "previous-round work must remain live")
+	require.Len(t, c.proposalContexts, 2)
+
+	currentCtx := verifyBundle(rnd + 2)
+	require.ErrorIs(t, firstCtx.Err(), context.Canceled)
+	require.NotContains(t, c.proposalContexts, rnd)
+	require.NoError(t, nextCtx.Err())
+	require.NoError(t, currentCtx.Err())
+	require.Len(t, c.proposalContexts, 2, "bundles must collect old round contexts without votes or payloads")
+}
+
+func TestCryptoVerifierFutureBundleVerification(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	ledger, addresses, selections, signers := readOnlyFixture100()
+	rnd := ledger.NextRound()
+	const future = 1000
+	var votes []vote
+	for i, address := range addresses {
+		uv, err := makeVote(rawVote{Sender: address, Round: rnd, Period: future, Step: next, Proposal: bottom}, signers[i], selections[i], ledger)
+		require.NoError(t, err)
+		v, err := uv.verify(ledger)
+		if err == nil {
+			votes = append(votes, v)
+		}
+	}
+	ub := makeBundle(config.Consensus[protocol.ConsensusCurrentVersion], bottom, votes, nil)
+	avv := MakeAsyncVoteVerifier(nil)
+	defer avv.Quit()
+	c := makeCryptoVerifier(ledger, testBlockValidator{}, avv, logging.TestingLog(t)).(*poolCryptoVerifier)
+	defer c.Quit()
+	payloadCtx := c.proposalContexts.addProposal(cryptoProposalRequest{Round: rnd, Period: 0})
+	defer c.proposalContexts[rnd].cancel()
+
+	verify := func(b unauthenticatedBundle) cryptoResult {
+		t.Helper()
+		require.NoError(t, bundleFresh(freshnessData{PlayerRound: rnd}, b))
+		c.VerifyBundle(context.Background(), cryptoBundleRequest{
+			message: message{Tag: protocol.VoteBundleTag, UnauthenticatedBundle: b},
+			Round:   rnd,
+		})
+		select {
+		case result := <-c.Verified(protocol.VoteBundleTag):
+			require.False(t, result.Cancelled)
+			require.NoError(t, payloadCtx.Err())
+			return result
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for bundle verification")
+			return cryptoResult{}
+		}
+	}
+
+	// Invalid future bundles must still be rejected, without cancelling payloads
+	// or retaining a new context for each completed request.
+	for per := period(future + 10); per > future; per-- {
+		invalid := ub
+		invalid.Period = per // signatures were made for a different period
+		require.NotNil(t, verify(invalid).Err)
+		require.Len(t, c.proposalContexts[rnd].periods, 2)
+	}
+
+	// A genuine future-period quorum must remain eligible for fast-forwarding.
+	result := verify(ub)
+	require.Nil(t, result.Err)
+	require.Equal(t, ub, result.Bundle.U)
+}
+
+// steppedExecPool holds tasks back from the wrapped pool. Enqueue forwards one
+// task for each value received on step, and every task once open is closed.
+type steppedExecPool struct {
+	execpool.ExecutionPool
+	step chan struct{}
+	open chan struct{}
+}
+
+func (p *steppedExecPool) Enqueue(ctx context.Context, t execpool.ExecFunc, arg any, i execpool.Priority, out chan any) error {
+	select {
+	case <-p.step:
+	case <-p.open:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return p.ExecutionPool.Enqueue(ctx, t, arg, i, out)
+}
+
+// steppedCryptoVerifier is a poolCryptoVerifier whose verification tasks pass
+// through a backlog in front of a steppedExecPool.
+type steppedCryptoVerifier struct {
+	*poolCryptoVerifier
+	pool    *steppedExecPool
+	backlog execpool.BacklogPool
+	open    func() // closes pool.open; safe to call more than once
+	quit    func() // calls Quit; safe to call more than once
+}
+
+func makeSteppedCryptoVerifier(t *testing.T, l LedgerReader, backlogSize int) steppedCryptoVerifier {
+	pool := &steppedExecPool{ExecutionPool: execpool.MakePool(t), step: make(chan struct{}), open: make(chan struct{})}
+	backlog := execpool.MakeBacklog(pool, backlogSize, execpool.HighPriority, t)
+	avv := MakeAsyncVoteVerifier(backlog)
+	c := makeCryptoVerifier(l, testBlockValidator{}, avv, logging.TestingLog(t)).(*poolCryptoVerifier)
+	v := steppedCryptoVerifier{
+		poolCryptoVerifier: c,
+		pool:               pool,
+		backlog:            backlog,
+		open:               sync.OnceFunc(func() { close(pool.open) }),
+		quit:               sync.OnceFunc(c.Quit),
+	}
+	t.Cleanup(func() {
+		// Held tasks must run before the workers blocked on them can exit.
+		v.open()
+		// Bound the wait, so that a test failing because Quit hangs does not
+		// hang again here.
+		stopped := make(chan struct{})
+		go func() {
+			v.quit()
+			avv.Quit()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(30 * time.Second):
+			t.Error("cryptoVerifier did not shut down")
+			return
+		}
+		backlog.Shutdown()
+		pool.Shutdown()
+	})
+	return v
+}
+
+// keylessBundle returns a bundle of n votes for step down from distinct random
+// senders, without credentials or signatures. Nothing rejects it before its
+// votes are verified.
+func keylessBundle(rnd round, n int) unauthenticatedBundle {
+	ub := unauthenticatedBundle{Round: rnd, Step: down}
+	ub.Votes = make([]voteAuthenticator, n)
+	for i := range ub.Votes {
+		crypto.RandBytes(ub.Votes[i].Sender[:])
+	}
+	return ub
+}
+
+// keylessVote returns a vote message from a random sender without a credential
+// or signature.
+func keylessVote(rnd round) message {
+	uv := unauthenticatedVote{R: rawVote{Round: rnd, Step: next}}
+	crypto.RandBytes(uv.R.Sender[:])
+	return message{Tag: protocol.AgreementVoteTag, UnauthenticatedVote: uv}
+}
+
+// feedKeylessBundle starts verifying a keyless bundle that is larger than the
+// backlog and waits until its votes have filled the backlog.
+func (v steppedCryptoVerifier) feedKeylessBundle(t *testing.T, rnd round, n int) {
+	t.Helper()
+	v.VerifyBundle(context.Background(), cryptoBundleRequest{
+		message: message{Tag: protocol.VoteBundleTag, UnauthenticatedBundle: keylessBundle(rnd, n)},
+		Round:   rnd,
+	})
+	require.Eventually(t, func() bool {
+		length, capacity := v.backlog.BufferSize()
+		return length == capacity
+	}, 10*time.Second, time.Millisecond, "bundle votes should fill the backlog")
+}
+
+// A bundle whose votes are being enqueued must not hold back individual votes.
+// The demux stops reading votes and proposals from the network while
+// ChannelFull(AgreementVoteTag) holds, and any peer can send bundles of
+// thousands of votes for the current round.
+func TestCryptoVerifierBundleDoesNotStarveVotes(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	ledger, _, _, _ := readOnlyFixture100()
+	rnd := ledger.NextRound()
+	const backlogSize = 4
+	v := makeSteppedCryptoVerifier(t, ledger, backlogSize)
+	numVotes := cap(v.votes.in)
+	bundleSize := 4*numVotes + 100
+	v.feedKeylessBundle(t, rnd, bundleSize)
+
+	// Fill votes.in while the bundle is being enqueued.
+	for i := range numVotes {
+		v.VerifyVote(context.Background(), cryptoVoteRequest{message: keylessVote(rnd), Round: rnd, TaskIndex: uint64(i)})
+	}
+	require.Eventually(t, func() bool {
+		return !v.ChannelFull(protocol.AgreementVoteTag)
+	}, 10*time.Second, time.Millisecond, "votes.in stayed full behind the bundle")
+
+	// Let tasks through one at a time. After k steps at most k+backlogSize+1
+	// tasks have been enqueued, so the bundle cannot finish enqueuing its votes,
+	// and cannot be handed to bundleWaitWorker, in fewer than
+	// bundleSize-backlogSize-1 steps. Every individual vote must be verified
+	// before that.
+	maxSteps := bundleSize - backlogSize - 2
+	verified := make(map[uint64]bool)
+	receive := func(res asyncVerifyVoteResponse) {
+		require.Error(t, res.err)
+		require.False(t, verified[res.index], "duplicate response for vote %d", res.index)
+		verified[res.index] = true
+	}
+	for steps := 0; len(verified) < numVotes && steps < maxSteps; steps++ {
+		select {
+		case res := <-v.VerifiedVotes():
+			receive(res)
+		default:
+		}
+		v.pool.step <- struct{}{}
+	}
+	timeout := time.After(10 * time.Second)
+	for len(verified) < numVotes {
+		select {
+		case res := <-v.VerifiedVotes():
+			receive(res)
+		case <-timeout:
+			require.FailNowf(t, "individual votes starved by bundle",
+				"%d of %d votes verified while the bundle was being enqueued", len(verified), numVotes)
+		}
+	}
+	select {
+	case <-v.Verified(protocol.VoteBundleTag):
+		require.FailNow(t, "bundle verified before all its votes were enqueued")
+	default:
+	}
+
+	// The bundle is still verified, and rejected, once the pool runs freely.
+	v.open()
+	select {
+	case res := <-v.Verified(protocol.VoteBundleTag):
+		require.NotNil(t, res.Err)
+		require.False(t, res.Cancelled)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "timed out waiting for bundle verification")
+	}
+}
+
+// Quit, called while bundleFillWorker and voteFillWorker are both blocked in
+// EnqueueBacklog, must return once the held tasks can run. All vote results
+// here fit in votes.out, so this does not cover a Quit with unread results.
+func TestCryptoVerifierQuitWhileFeedingBundle(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	ledger, _, _, _ := readOnlyFixture100()
+	rnd := ledger.NextRound()
+	v := makeSteppedCryptoVerifier(t, ledger, 4)
+	v.feedKeylessBundle(t, rnd, 4*cap(v.votes.in)+100)
+	for i := range cap(v.votes.in) {
+		v.VerifyVote(context.Background(), cryptoVoteRequest{message: keylessVote(rnd), Round: rnd, TaskIndex: uint64(i)})
+	}
+	// voteFillWorker has taken a vote, and blocks on the full backlog.
+	require.Eventually(t, func() bool {
+		return len(v.votes.in) < cap(v.votes.in)
+	}, 10*time.Second, time.Millisecond, "voteFillWorker did not take a vote")
+
+	quitDone := make(chan struct{})
+	go func() {
+		v.quit()
+		close(quitDone)
+	}()
+	require.Eventually(t, func() bool {
+		select {
+		case <-v.poolCryptoVerifier.quit:
+			return true
+		default:
+			return false
+		}
+	}, 10*time.Second, time.Millisecond, "Quit did not start")
+	v.open()
+	select {
+	case <-quitDone:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "Quit did not return")
+	}
 }
