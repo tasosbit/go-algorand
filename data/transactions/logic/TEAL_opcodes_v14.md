@@ -1862,17 +1862,19 @@ Boxes are of constant length. If D < len(E), then len(E)-D bytes will be removed
 - Bytecode: 0xe0 {uint8}
 - Stack: ..., A: []byte, B: []byte &rarr; ..., []byte
 - for curve points A and B, return the curve point A + B
-- **Cost**: BN254g1=125; BN254g2=170; BLS12_381g1=205; BLS12_381g2=290
+- **Cost**: BN254g1=125; BN254g2=170; BLS12_381g1=205; BLS12_381g2=290; ED25519=200
 - Availability: v10
 
 ### EC Groups
 
-| INDEX | NAME | NOTES |
-| :-: | :------ | :--------- |
-| 0 | BN254g1 | G1 of the BN254 curve. Points encoded as 32 byte X following by 32 byte Y |
-| 1 | BN254g2 | G2 of the BN254 curve. Points encoded as 64 byte X following by 64 byte Y |
-| 2 | BLS12_381g1 | G1 of the BLS 12-381 curve. Points encoded as 48 byte X following by 48 byte Y |
-| 3 | BLS12_381g2 | G2 of the BLS 12-381 curve. Points encoded as 96 byte X following by 96 byte Y |
+| INDEX | NAME | IN | NOTES |
+| :-: | :------ |:-:| :--------- |
+| 0 | BN254g1 |      | G1 of the BN254 curve. Points encoded as 32 byte X following by 32 byte Y |
+| 1 | BN254g2 |      | G2 of the BN254 curve. Points encoded as 64 byte X following by 64 byte Y |
+| 2 | BLS12_381g1 |      | G1 of the BLS 12-381 curve. Points encoded as 48 byte X following by 48 byte Y |
+| 3 | BLS12_381g2 |      | G2 of the BLS 12-381 curve. Points encoded as 96 byte X following by 96 byte Y |
+| 4 | ED25519 | v14  | The Edwards25519 (ed25519) curve. Points encoded as 32 byte X followed by 32 byte Y. Not valid for ec_pairing_check, which has no pairing to check. |
+| 5 | ED25519_Monero | v14  | The Edwards25519 curve, mapped by the function CryptoNote defined (ge_fromfe_frombytes_vartime) and Monero's hash_to_ec uses, rather than by Elligator 2. Only valid for ec_map_to, being a choice of map rather than a group. |
 
 A and B are curve points in affine representation: field element X concatenated with field element Y. Field element `Z` is encoded as follows.
 For the base field elements (Fp), `Z` is encoded as a big-endian number and must be lower than the field modulus.
@@ -1891,10 +1893,11 @@ Does _not_ check if A and B are in the main prime-order subgroup.
 - Bytecode: 0xe1 {uint8}
 - Stack: ..., A: []byte, B: []byte &rarr; ..., []byte
 - for curve point A and scalar B, return the curve point BA, the point A multiplied by the scalar B.
-- **Cost**: BN254g1=1810; BN254g2=3430; BLS12_381g1=2950; BLS12_381g2=6530
+- **Cost**: BN254g1=1810; BN254g2=3430; BLS12_381g1=2950; BLS12_381g2=6530; ED25519=1600
 - Availability: v10
 
 A is a curve point encoded and checked as described in `ec_add`. Scalar B is interpreted as a big-endian unsigned integer. Fails if B exceeds 32 bytes.
+B is reduced modulo the order of the main prime-order subgroup of G before use, so scalars larger than that order wrap around. When A is in that subgroup the result is the ordinary multiple of A by B. Subgroup membership is not checked, as in `ec_add`. For `BN254g2`, `BLS12_381g1`, and `BLS12_381g2`, programs must not rely on the result when A is outside the main prime-order subgroup.
 
 ## ec_pairing_check
 
@@ -1913,10 +1916,10 @@ A and B are concatenated points, encoded and checked as described in `ec_add`. A
 - Bytecode: 0xe3 {uint8}
 - Stack: ..., A: []byte, B: []byte &rarr; ..., []byte
 - for curve points A and scalars B, return curve point B0A0 + B1A1 + B2A2 + ... + BnAn
-- **Cost**: BN254g1=3600 + 90 per 32 bytes of B; BN254g2=7200 + 270 per 32 bytes of B; BLS12_381g1=6500 + 95 per 32 bytes of B; BLS12_381g2=14850 + 485 per 32 bytes of B
+- **Cost**: BN254g1=3600 + 90 per 32 bytes of B; BN254g2=7200 + 270 per 32 bytes of B; BLS12_381g1=6500 + 95 per 32 bytes of B; BLS12_381g2=14850 + 485 per 32 bytes of B; ED25519=1200 + 385 per 32 bytes of B
 - Availability: v10
 
-A is a list of concatenated points, encoded and checked as described in `ec_add`. B is a list of concatenated scalars which, unlike ec_scalar_mul, must all be exactly 32 bytes long.
+A is a list of concatenated points, encoded and checked as described in `ec_add`. B is a list of concatenated scalars which, unlike `ec_scalar_mul`, must all be exactly 32 bytes long. Each product formed as described in `ec_scalar_mul`.
 The operation computes the sum of the individual scalar multiplications, and is often called multi-exponentiation. AVM values are limited to 4096 bytes, so `ec_multi_scalar_mul` is limited by the size of the points in the group being operated upon.
 
 ## ec_subgroup_check
@@ -1925,7 +1928,7 @@ The operation computes the sum of the individual scalar multiplications, and is 
 - Bytecode: 0xe4 {uint8}
 - Stack: ..., A: []byte &rarr; ..., bool
 - 1 if A is in the main prime-order subgroup of G (including the point at infinity) else 0. Program fails if A is not in G at all.
-- **Cost**: BN254g1=20; BN254g2=3100; BLS12_381g1=1850; BLS12_381g2=2340
+- **Cost**: BN254g1=20; BN254g2=3100; BLS12_381g1=1850; BLS12_381g2=2340; ED25519=1300
 - Availability: v10
 
 ## ec_map_to
@@ -1934,10 +1937,13 @@ The operation computes the sum of the individual scalar multiplications, and is 
 - Bytecode: 0xe5 {uint8}
 - Stack: ..., A: []byte &rarr; ..., []byte
 - maps field element A to group G
-- **Cost**: BN254g1=630; BN254g2=3300; BLS12_381g1=1950; BLS12_381g2=8150
+- **Cost**: BN254g1=630; BN254g2=3300; BLS12_381g1=1950; BLS12_381g2=8150; ED25519=500; ED25519_Monero=350
 - Availability: v10
 
-BN254 points are mapped by the SVDW map. BLS12-381 points are mapped by the SSWU map.
+BN254 points are mapped by the SVDW map. BLS12-381 points are mapped by the SSWU map. Starting at v14, ED25519 points are mapped by Elligator 2, as RFC 9380 specifies for edwards25519.
+This is a map, not a hash. It takes a field element, not a message, and its output is not uniform over the group. To hash a message to a group element, derive the field element as RFC 9380 does (expand_message with a domain separation tag), and for an output that behaves like a random oracle, derive two field elements, map each, and add the results.
+ED25519_Monero, also available starting at v14, is the same curve under a different map: the one CryptoNote defined as ge_fromfe_frombytes_vartime, which Monero's hash_to_ec uses to find the point behind a key image. It is here so that Monero's ring signatures can be checked, and it is not interchangeable with ED25519, which computes the same point for only half of its inputs and the negation for the rest. Monero applies its map to a keccak-256 digest read little-endian, so a program reverses that digest and reduces it modulo the field order to form the field element this opcode takes.
+The result is always in the group: each map clears the cofactor.
 G1 element inputs are base field elements and G2 element inputs are quadratic field elements, with nearly the same encoding rules (for field elements) as defined in `ec_add`. There is one difference of encoding rule: G1 element inputs do not need to be 0-padded if they fit in less than 32 bytes for BN254 and less than 48 bytes for BLS12-381. (As usual, the empty byte array represents 0.) G2 elements inputs need to be always have the required size.
 
 ## mimc

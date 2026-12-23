@@ -1644,7 +1644,7 @@ func TestMLDSAVerifyInputs(t *testing.T) {
 		bad[imm] = byte(invalidMLDSAConfig)
 		var txn transactions.SignedTxn
 		txn.Lsig.Args = [][]byte{msg, sig, pk, nil}
-		testLogicBytes(t, bad, defaultSigParams(txn), "mldsa_verify reported non-positive cost", "mldsa_verify returned 0 cost")
+		testLogicBytes(t, bad, defaultSigParams(txn), "mldsa_verify reported non-positive cost", "mldsa_verify unknown field")
 	}
 }
 
