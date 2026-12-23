@@ -108,6 +108,8 @@ const cryptoCostVersion = 14
 
 const edwardsVersion = 14 // ED25519 group for the ec_ opcodes, and its two maps for ec_map_to
 
+const nistVersion = 14 // P384 group for the ec_ opcodes but ec_pairing_check and ec_map_to
+
 // LogicSigOffCurveVersion is the first AVM version where LogicSig programs
 // assembled by this package are expected to hash to an off-curve address.
 const LogicSigOffCurveVersion = 13
@@ -1051,14 +1053,16 @@ var OpSpecs = []OpSpec{
 			BN254g1: 125, BN254g2: 170,
 			BLS12_381g1: 205, BLS12_381g2: 290,
 			ED25519:        200, // uncompressed points: one output inversion dominates; 1.6x a BN254g1 add, by BenchmarkEd25519
-			ED25519_Monero: unreachableCost})},
+			ED25519_Monero: unreachableCost,
+			P384:           1_000})}, // ~4.87x ED25519 ec_add in BenchmarkP384: decodes, a complete add, an inversion to encode
 
 	{0xe1, "ec_scalar_mul", opEcScalarMul, proto("bb:b"), pairingVersion,
 		costByField("g", &ecArithGroups, []int{
 			BN254g1: 1810, BN254g2: 3430,
 			BLS12_381g1: 2950, BLS12_381g2: 6530,
 			ED25519:        1600, // 40us for the worst-case scalar, by BenchmarkEd25519
-			ED25519_Monero: unreachableCost})},
+			ED25519_Monero: unreachableCost,
+			P384:           16_100})}, // ~10.04x ED25519 ec_scalar_mul (worst) in BenchmarkP384; nistec is constant time
 
 	{0xe2, "ec_pairing_check", opEcPairingCheck, proto("bb:T"), pairingVersion,
 		costByFieldAndLength("g", &ecPairingGroups, []costDescriptor{
@@ -1083,49 +1087,57 @@ var OpSpecs = []OpSpec{
 				chunkSize: bls12381g2Size,
 			},
 			ED25519:        {baseCost: unreachableCost},
-			ED25519_Monero: {baseCost: unreachableCost}})},
+			ED25519_Monero: {baseCost: unreachableCost},
+			P384:           {baseCost: unreachableCost}})},
 
 	{0xe3, "ec_multi_scalar_mul", opEcMultiScalarMul, proto("bb:b"), pairingVersion,
 		costByFieldAndLength("g", &ecArithGroups, []costDescriptor{
 			BN254g1: {
 				baseCost:  3_600,
 				chunkCost: 90,
-				chunkSize: scalarSize,
+				chunkSize: narrow[uint16](ecScalarSize(BN254g1)),
 			},
 			BN254g2: {
 				baseCost:  7_200,
 				chunkCost: 270,
-				chunkSize: scalarSize,
+				chunkSize: narrow[uint16](ecScalarSize(BN254g2)),
 			},
 			BLS12_381g1: {
 				baseCost:  6_500,
 				chunkCost: 95,
-				chunkSize: scalarSize,
+				chunkSize: narrow[uint16](ecScalarSize(BLS12_381g1)),
 			},
 			BLS12_381g2: {
 				baseCost:  14_850,
 				chunkCost: 485,
-				chunkSize: scalarSize,
+				chunkSize: narrow[uint16](ecScalarSize(BLS12_381g2)),
 			},
 			ED25519: { // the doublings are shared, so only the per-point additions scale
 				baseCost:  1_200,
 				chunkCost: 385,
-				chunkSize: scalarSize,
+				chunkSize: narrow[uint16](ecScalarSize(ED25519)),
 			},
-			ED25519_Monero: {baseCost: unreachableCost}})},
+			ED25519_Monero: {baseCost: unreachableCost},
+			P384: { // one ScalarMult per point, nothing shared; a line fit to 1, 2, 4 and 8 points in BenchmarkP384
+				baseCost:  500,    // the intercept, ~2.44x ED25519 ec_add
+				chunkCost: 15_800, // the slope, ~9.86x ED25519 ec_scalar_mul (worst) per point
+				chunkSize: narrow[uint16](ecScalarSize(P384)),
+			}})},
 
 	{0xe4, "ec_subgroup_check", opEcSubgroupCheck, proto("b:T"), pairingVersion,
 		costByField("g", &ecArithGroups, []int{
 			BN254g1: 20, BN254g2: 3_100, // g1 subgroup is nearly a no-op
 			BLS12_381g1: 1_850, BLS12_381g2: 2_340,
 			ED25519:        1_300, // ~one scalar mul ([L]P), not cheap like g1; by BenchmarkEd25519
-			ED25519_Monero: unreachableCost})},
+			ED25519_Monero: unreachableCost,
+			P384:           50})}, // ~0.18x ED25519 ec_add in BenchmarkP384: cofactor 1, so this only decodes
 	{0xe5, "ec_map_to", opEcMapTo, proto("b:b"), pairingVersion,
-		costByField("g", &EcGroups, []int{
+		costByField("g", &ecMapToGroups, []int{
 			BN254g1: 630, BN254g2: 3_300,
 			BLS12_381g1: 1_950, BLS12_381g2: 8_150,
-			ED25519:        500,    // elligator2, 12.3us on the branch that takes two square roots
-			ED25519_Monero: 350})}, // 8.6us on each of its four branches, one root apiece
+			ED25519:        500, // elligator2, 12.3us on the branch that takes two square roots
+			ED25519_Monero: 350, // 8.6us on each of its four branches, one root apiece
+			P384:           unreachableCost})},
 	{0xe6, "mimc", opMimc, proto("b:b{32}"), mimcVersion, costByFieldAndLength("c", &MimcConfigs, []costDescriptor{
 		BN254Mp110: {
 			baseCost:  10,

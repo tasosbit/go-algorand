@@ -1862,7 +1862,7 @@ Boxes are of constant length. If D < len(E), then len(E)-D bytes will be removed
 - Bytecode: 0xe0 {uint8}
 - Stack: ..., A: []byte, B: []byte &rarr; ..., []byte
 - for curve points A and B, return the curve point A + B
-- **Cost**: BN254g1=125; BN254g2=170; BLS12_381g1=205; BLS12_381g2=290; ED25519=200
+- **Cost**: BN254g1=125; BN254g2=170; BLS12_381g1=205; BLS12_381g2=290; ED25519=200; P384=1000
 - Availability: v10
 
 ### EC Groups
@@ -1875,6 +1875,7 @@ Boxes are of constant length. If D < len(E), then len(E)-D bytes will be removed
 | 3 | BLS12_381g2 |      | G2 of the BLS 12-381 curve. Points encoded as 96 byte X following by 96 byte Y |
 | 4 | ED25519 | v14  | The Edwards25519 (ed25519) curve. Points encoded as 32 byte X followed by 32 byte Y. Not valid for ec_pairing_check, which has no pairing to check. |
 | 5 | ED25519_Monero | v14  | The Edwards25519 curve, mapped by the function CryptoNote defined (ge_fromfe_frombytes_vartime) and Monero's hash_to_ec uses, rather than by Elligator 2. Only valid for ec_map_to, being a choice of map rather than a group. |
+| 6 | P384 | v14  | NIST P-384 (secp384r1). Points encoded as 48 byte X followed by 48 byte Y. Not valid for ec_pairing_check or ec_map_to. |
 
 A and B are curve points in affine representation: field element X concatenated with field element Y. Field element `Z` is encoded as follows.
 For the base field elements (Fp), `Z` is encoded as a big-endian number and must be lower than the field modulus.
@@ -1893,10 +1894,10 @@ Does _not_ check if A and B are in the main prime-order subgroup.
 - Bytecode: 0xe1 {uint8}
 - Stack: ..., A: []byte, B: []byte &rarr; ..., []byte
 - for curve point A and scalar B, return the curve point BA, the point A multiplied by the scalar B.
-- **Cost**: BN254g1=1810; BN254g2=3430; BLS12_381g1=2950; BLS12_381g2=6530; ED25519=1600
+- **Cost**: BN254g1=1810; BN254g2=3430; BLS12_381g1=2950; BLS12_381g2=6530; ED25519=1600; P384=16100
 - Availability: v10
 
-A is a curve point encoded and checked as described in `ec_add`. Scalar B is interpreted as a big-endian unsigned integer. Fails if B exceeds 32 bytes.
+A is a curve point encoded and checked as described in `ec_add`. Scalar B is interpreted as a big-endian unsigned integer. Fails if B exceeds the group's scalar size, which is 32 bytes, or 48 bytes for `P384` (starting at v14).
 B is reduced modulo the order of the main prime-order subgroup of G before use, so scalars larger than that order wrap around. When A is in that subgroup the result is the ordinary multiple of A by B. Subgroup membership is not checked, as in `ec_add`. For `BN254g2`, `BLS12_381g1`, and `BLS12_381g2`, programs must not rely on the result when A is outside the main prime-order subgroup.
 
 ## ec_pairing_check
@@ -1916,10 +1917,10 @@ A and B are concatenated points, encoded and checked as described in `ec_add`. A
 - Bytecode: 0xe3 {uint8}
 - Stack: ..., A: []byte, B: []byte &rarr; ..., []byte
 - for curve points A and scalars B, return curve point B0A0 + B1A1 + B2A2 + ... + BnAn
-- **Cost**: BN254g1=3600 + 90 per 32 bytes of B; BN254g2=7200 + 270 per 32 bytes of B; BLS12_381g1=6500 + 95 per 32 bytes of B; BLS12_381g2=14850 + 485 per 32 bytes of B; ED25519=1200 + 385 per 32 bytes of B
+- **Cost**: BN254g1=3600 + 90 per 32 bytes of B; BN254g2=7200 + 270 per 32 bytes of B; BLS12_381g1=6500 + 95 per 32 bytes of B; BLS12_381g2=14850 + 485 per 32 bytes of B; ED25519=1200 + 385 per 32 bytes of B; P384=500 + 15800 per 48 bytes of B
 - Availability: v10
 
-A is a list of concatenated points, encoded and checked as described in `ec_add`. B is a list of concatenated scalars which, unlike `ec_scalar_mul`, must all be exactly 32 bytes long. Each product formed as described in `ec_scalar_mul`.
+A is a list of concatenated points, encoded and checked as described in `ec_add`. B is a list of concatenated scalars which, unlike `ec_scalar_mul`, must all be exactly the group's scalar size long: 32 bytes, or 48 bytes for `P384` (starting at v14). Each product formed as described in `ec_scalar_mul`.
 The operation computes the sum of the individual scalar multiplications, and is often called multi-exponentiation. AVM values are limited to 4096 bytes, so `ec_multi_scalar_mul` is limited by the size of the points in the group being operated upon.
 
 ## ec_subgroup_check
@@ -1928,7 +1929,7 @@ The operation computes the sum of the individual scalar multiplications, and is 
 - Bytecode: 0xe4 {uint8}
 - Stack: ..., A: []byte &rarr; ..., bool
 - 1 if A is in the main prime-order subgroup of G (including the point at infinity) else 0. Program fails if A is not in G at all.
-- **Cost**: BN254g1=20; BN254g2=3100; BLS12_381g1=1850; BLS12_381g2=2340; ED25519=1300
+- **Cost**: BN254g1=20; BN254g2=3100; BLS12_381g1=1850; BLS12_381g2=2340; ED25519=1300; P384=50
 - Availability: v10
 
 ## ec_map_to

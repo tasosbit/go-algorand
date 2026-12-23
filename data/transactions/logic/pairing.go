@@ -23,6 +23,7 @@ import (
 
 	"filippo.io/edwards25519"
 	edfield "filippo.io/edwards25519/field"
+	"filippo.io/nistec"
 	"github.com/consensys/gnark-crypto/ecc"
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	bls12381fp "github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
@@ -69,6 +70,8 @@ func opEcAdd(cx *EvalContext) error {
 		res, err = bls12381G2Add(a, b)
 	case ED25519:
 		res, err = ed25519Add(a, b)
+	case P384:
+		res, err = p384Add(a, b)
 	default:
 		err = fmt.Errorf("invalid ec_add group %s", group)
 	}
@@ -92,8 +95,8 @@ func opEcScalarMul(cx *EvalContext) error {
 	prev := last - 1
 	aBytes := cx.Stack[prev].Bytes
 	kBytes := cx.Stack[last].Bytes
-	if len(kBytes) > scalarSize {
-		return fmt.Errorf("ec_scalar_mul scalar len is %d, exceeds 32", len(kBytes))
+	if size := ecScalarSize(fs.field); len(kBytes) > size {
+		return fmt.Errorf("ec_scalar_mul scalar len is %d, exceeds %d", len(kBytes), size)
 	}
 	k := new(big.Int).SetBytes(kBytes)
 
@@ -110,6 +113,8 @@ func opEcScalarMul(cx *EvalContext) error {
 		res, err = bls12381G2ScalarMul(aBytes, k)
 	case ED25519:
 		res, err = ed25519ScalarMul(aBytes, k)
+	case P384:
+		res, err = p384ScalarMul(aBytes, k)
 	default:
 		err = fmt.Errorf("invalid ec_scalar_mul group %s", group)
 	}
@@ -185,6 +190,8 @@ func opEcMultiScalarMul(cx *EvalContext) error {
 		res, err = bls12381G2MultiMul(pointBytes, scalarBytes)
 	case ED25519:
 		res, err = ed25519MultiMul(pointBytes, scalarBytes)
+	case P384:
+		res, err = p384MultiMul(pointBytes, scalarBytes)
 	default:
 		err = fmt.Errorf("invalid ec_multi_scalar_mul group %s", group)
 	}
@@ -219,6 +226,8 @@ func opEcSubgroupCheck(cx *EvalContext) error {
 		ok, err = bls12381G2SubgroupCheck(pointBytes)
 	case ED25519:
 		ok, err = ed25519SubgroupCheck(pointBytes)
+	case P384:
+		ok, err = p384SubgroupCheck(pointBytes)
 	default:
 		err = fmt.Errorf("invalid ec_subgroup_check group %s", group)
 	}
@@ -276,7 +285,8 @@ const (
 	ed25519fpSize    = 32
 	ed25519PointSize = 2 * ed25519fpSize // uncompressed affine: 32 byte X then 32 byte Y, big-endian
 
-	scalarSize = 32
+	p384fpSize    = 48
+	p384PointSize = 2 * p384fpSize // uncompressed affine: 48 byte X then 48 byte Y, big-endian
 )
 
 var bls12381Modulus = bls12381fp.Modulus()
@@ -466,6 +476,7 @@ var mecLimit = ecc.MultiExpConfig{
 const bls12381G1MultiMulThreshold = 2 // determined by BenchmarkFindMultiMulCutoff
 
 func bls12381G1MultiMul(pointBytes, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BLS12_381g1)
 	points, err := bytesToBLS12381G1s(pointBytes, false)
 	if err != nil {
 		return nil, err
@@ -480,6 +491,7 @@ func bls12381G1MultiMul(pointBytes, scalarBytes []byte) ([]byte, error) {
 }
 
 func bls12381G1MultiMulLarge(points []bls12381.G1Affine, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BLS12_381g1)
 	scalars := make([]bls12381fr.Element, len(points))
 	for i := range scalars {
 		scalars[i].SetBytes(scalarBytes[i*scalarSize : (i+1)*scalarSize])
@@ -492,6 +504,7 @@ func bls12381G1MultiMulLarge(points []bls12381.G1Affine, scalarBytes []byte) ([]
 }
 
 func bls12381G1MultiMulSmall(points []bls12381.G1Affine, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BLS12_381g1)
 	// There must be at least one point. Start with it, rather than the identity.
 	k := new(big.Int).SetBytes(scalarBytes[:scalarSize])
 	var sum bls12381.G1Affine
@@ -511,6 +524,7 @@ func bls12381G1MultiMulSmall(points []bls12381.G1Affine, scalarBytes []byte) ([]
 const bls12381G2MultiMulThreshold = 2 // determined by BenchmarkFindMultiMulCutoff
 
 func bls12381G2MultiMul(pointBytes, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BLS12_381g2)
 	points, err := bytesToBLS12381G2s(pointBytes, false)
 	if err != nil {
 		return nil, err
@@ -525,6 +539,7 @@ func bls12381G2MultiMul(pointBytes, scalarBytes []byte) ([]byte, error) {
 }
 
 func bls12381G2MultiMulLarge(points []bls12381.G2Affine, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BLS12_381g2)
 	scalars := make([]bls12381fr.Element, len(points))
 	for i := range scalars {
 		scalars[i].SetBytes(scalarBytes[i*scalarSize : (i+1)*scalarSize])
@@ -537,6 +552,7 @@ func bls12381G2MultiMulLarge(points []bls12381.G2Affine, scalarBytes []byte) ([]
 }
 
 func bls12381G2MultiMulSmall(points []bls12381.G2Affine, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BLS12_381g2)
 	// There must be at least one point. Start with it, rather than the identity.
 	k := new(big.Int).SetBytes(scalarBytes[:scalarSize])
 	var sum bls12381.G2Jac
@@ -781,6 +797,7 @@ func bn254PairingCheck(g1Bytes, g2Bytes []byte) (bool, error) {
 const bn254G1MultiMulThreshold = 3 // determined by BenchmarkFindMultiMulCutoff
 
 func bn254G1MultiMul(pointBytes, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BN254g1)
 	points, err := bytesToBN254G1s(pointBytes, false)
 	if err != nil {
 		return nil, err
@@ -795,6 +812,7 @@ func bn254G1MultiMul(pointBytes, scalarBytes []byte) ([]byte, error) {
 }
 
 func bn254G1MultiMulLarge(points []bn254.G1Affine, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BN254g1)
 	scalars := make([]bn254fr.Element, len(points))
 	for i := range scalars {
 		scalars[i].SetBytes(scalarBytes[i*scalarSize : (i+1)*scalarSize])
@@ -807,6 +825,7 @@ func bn254G1MultiMulLarge(points []bn254.G1Affine, scalarBytes []byte) ([]byte, 
 }
 
 func bn254G1MultiMulSmall(points []bn254.G1Affine, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BN254g1)
 	// There must be at least one point. Start with it, rather than the identity.
 	k := new(big.Int).SetBytes(scalarBytes[:scalarSize])
 	var sum bn254.G1Affine
@@ -826,6 +845,7 @@ func bn254G1MultiMulSmall(points []bn254.G1Affine, scalarBytes []byte) ([]byte, 
 const bn254G2MultiMulThreshold = 2 // determined by BenchmarkFindMultiMulCutoff
 
 func bn254G2MultiMul(pointBytes, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BN254g2)
 	points, err := bytesToBN254G2s(pointBytes, false)
 	if err != nil {
 		return nil, err
@@ -840,6 +860,7 @@ func bn254G2MultiMul(pointBytes, scalarBytes []byte) ([]byte, error) {
 }
 
 func bn254G2MultiMulLarge(points []bn254.G2Affine, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BN254g2)
 	scalars := make([]bn254fr.Element, len(points))
 	for i := range scalars {
 		scalars[i].SetBytes(scalarBytes[i*scalarSize : (i+1)*scalarSize])
@@ -852,6 +873,7 @@ func bn254G2MultiMulLarge(points []bn254.G2Affine, scalarBytes []byte) ([]byte, 
 }
 
 func bn254G2MultiMulSmall(points []bn254.G2Affine, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(BN254g2)
 	// There must be at least one point. Start with it, rather than the identity.
 	k := new(big.Int).SetBytes(scalarBytes[:scalarSize])
 	var sum bn254.G2Jac
@@ -1043,6 +1065,7 @@ func ed25519ScalarMul(aBytes []byte, k *big.Int) ([]byte, error) {
 }
 
 func ed25519MultiMul(pointBytes, scalarBytes []byte) ([]byte, error) {
+	scalarSize := ecScalarSize(ED25519)
 	if len(pointBytes)%ed25519PointSize != 0 {
 		return nil, fmt.Errorf("bad ed25519 points length %d, not a multiple of %d", len(pointBytes), ed25519PointSize)
 	}
@@ -1363,4 +1386,126 @@ func ed25519MoneroMapTo(fpBytes []byte) ([]byte, error) {
 	}
 	point.MultByCofactor(&point) // ge_mul8
 	return ed25519PointToBytes(&point), nil
+}
+
+// p384Order is n, the prime order of the P-384 group. The cofactor is 1, so
+// it is the order of the whole curve.
+var p384Order, _ = new(big.Int).SetString("39402006196394479212279040100143613805079739270465446667946905279627659399113263569398956308152294913554433653942643", 10)
+
+// bytesToP384Point decodes an uncompressed point: 48 byte big-endian X followed
+// by 48 byte big-endian Y, the encoding the other ec_ groups use. 96 zero bytes
+// are the identity, as (0, 0) is for the other groups. (0, 0) is not on P-384,
+// so that spelling is free, but note that x = 0 is: (0, sqrt(b)) is an ordinary
+// point. Anything else goes to nistec's SEC 1 decoder, which rejects a
+// coordinate at or above p and a point that is not on the curve.
+func bytesToP384Point(b []byte) (*nistec.P384Point, error) {
+	if len(b) != p384PointSize {
+		return nil, fmt.Errorf("bad P384 point length %d. Expected %d", len(b), p384PointSize)
+	}
+	if isZeros(b) {
+		return nistec.NewP384Point(), nil
+	}
+	var sec1 [1 + p384PointSize]byte
+	sec1[0] = 4 // uncompressed
+	copy(sec1[1:], b)
+	point, err := nistec.NewP384Point().SetBytes(sec1[:])
+	if err != nil {
+		return nil, fmt.Errorf("invalid P384 point: %w", err)
+	}
+	return point, nil
+}
+
+// isZeros reports whether b is all zero bytes. It is only ever asked about
+// public values, so it need not be constant time.
+func isZeros(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// p384PointToBytes encodes a point as 48 byte big-endian X followed by 48 byte
+// big-endian Y, and the identity as 96 zero bytes.
+func p384PointToBytes(point *nistec.P384Point) []byte {
+	if point.IsInfinity() == 1 {
+		return make([]byte, p384PointSize)
+	}
+	return point.Bytes()[1:] // drop the SEC 1 uncompressed tag
+}
+
+// p384Scalar reduces a big-endian integer modulo n, and left-pads it to the 48
+// bytes nistec's ScalarMult expects.
+func p384Scalar(k *big.Int) []byte {
+	return new(big.Int).Mod(k, p384Order).FillBytes(make([]byte, ecScalarSize(P384)))
+}
+
+func p384Add(aBytes, bBytes []byte) ([]byte, error) {
+	a, err := bytesToP384Point(aBytes)
+	if err != nil {
+		return nil, err
+	}
+	b, err := bytesToP384Point(bBytes)
+	if err != nil {
+		return nil, err
+	}
+	return p384PointToBytes(nistec.NewP384Point().Add(a, b)), nil
+}
+
+// nistec's ScalarMult is constant time, so unlike the variable-time edwards25519
+// routines no scalar makes it do more work than another, and its cost is the
+// same for every scalar of the right length.
+func p384ScalarMul(aBytes []byte, k *big.Int) ([]byte, error) {
+	a, err := bytesToP384Point(aBytes)
+	if err != nil {
+		return nil, err
+	}
+	res, err := nistec.NewP384Point().ScalarMult(a, p384Scalar(k))
+	if err != nil {
+		return nil, err
+	}
+	return p384PointToBytes(res), nil
+}
+
+// p384MultiMul is the sum of one ScalarMult per point. nistec offers nothing
+// that shares the doublings between points, so the cost is linear in the number
+// of points, with no base worth speaking of.
+func p384MultiMul(pointBytes, scalarBytes []byte) ([]byte, error) {
+	if len(pointBytes)%p384PointSize != 0 {
+		return nil, fmt.Errorf("bad P384 points length %d, not a multiple of %d", len(pointBytes), p384PointSize)
+	}
+	n := len(pointBytes) / p384PointSize
+	if n == 0 {
+		return nil, errEmptyInput // as the other groups do, though the empty sum is the identity
+	}
+	scalarSize := ecScalarSize(P384)
+	if len(scalarBytes) != scalarSize*n {
+		return nil, fmt.Errorf("bad scalars length %d. Expected %d", len(scalarBytes), scalarSize*n)
+	}
+	sum := nistec.NewP384Point()
+	term := nistec.NewP384Point()
+	k := new(big.Int)
+	for i := range n {
+		point, err := bytesToP384Point(pointBytes[i*p384PointSize : (i+1)*p384PointSize])
+		if err != nil {
+			return nil, err
+		}
+		k.SetBytes(scalarBytes[i*scalarSize : (i+1)*scalarSize])
+		if _, err = term.ScalarMult(point, p384Scalar(k)); err != nil {
+			return nil, err
+		}
+		sum.Add(sum, term)
+	}
+	return p384PointToBytes(sum), nil
+}
+
+// p384SubgroupCheck decodes the point and reports true. P-384's cofactor is 1,
+// so every point on the curve, the identity included, is in the prime-order
+// group, and a point that is not on the curve fails to decode.
+func p384SubgroupCheck(pointBytes []byte) (bool, error) {
+	if _, err := bytesToP384Point(pointBytes); err != nil {
+		return false, err
+	}
+	return true, nil
 }

@@ -476,7 +476,8 @@ func fieldsAndTypes(group logic.FieldGroup, version uint64, modes logic.RunMode)
 //
 // The "EC" section is written by ec_add, whose group omits ED25519_Monero, a
 // choice of map rather than a group to add points in. ec_map_to does accept it,
-// so the shared section has to list it.
+// so the shared section has to list it. No opcode takes every group (ec_map_to
+// omits P384), so the full list is EcGroups, which no opcode uses directly.
 var docGroupOverrides = map[string]*logic.FieldGroup{
 	"EC": &logic.EcGroups,
 }

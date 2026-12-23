@@ -8911,7 +8911,8 @@
         "BN254g2",
         "BLS12_381g1",
         "BLS12_381g2",
-        "ED25519"
+        "ED25519",
+        "P384"
       ],
       "ArgDetails": [
         {
@@ -8943,9 +8944,15 @@
           "Doc": "The Edwards25519 (ed25519) curve. Points encoded as 32 byte X followed by 32 byte Y. Not valid for ec_pairing_check, which has no pairing to check.",
           "ByteEncoding": 4,
           "Version": 14
+        },
+        {
+          "Name": "P384",
+          "Doc": "NIST P-384 (secp384r1). Points encoded as 48 byte X followed by 48 byte Y. Not valid for ec_pairing_check or ec_map_to.",
+          "ByteEncoding": 6,
+          "Version": 14
         }
       ],
-      "DocCost": "BN254g1=125; BN254g2=170; BLS12_381g1=205; BLS12_381g2=290; ED25519=200",
+      "DocCost": "BN254g1=125; BN254g2=170; BLS12_381g1=205; BLS12_381g2=290; ED25519=200; P384=1000",
       "Doc": "for curve points A and B, return the curve point A + B",
       "DocExtra": "A and B are curve points in affine representation: field element X concatenated with field element Y. Field element `Z` is encoded as follows.\nFor the base field elements (Fp), `Z` is encoded as a big-endian number and must be lower than the field modulus.\nFor the quadratic field extension (Fp2), `Z` is encoded as the concatenation of the individual encoding of the coefficients. For an Fp2 element of the form `Z = Z0 + Z1 i`, where `i` is a formal quadratic non-residue, the encoding of Z is the concatenation of the encoding of `Z0` and `Z1` in this order. (`Z0` and `Z1` must be less than the field modulus).\n\nThe point at infinity is encoded as `(X,Y) = (0,0)`.\nGroups G1 and G2 are denoted additively.\n\nFails if A or B is not in G.\nA and/or B are allowed to be the point at infinity.\nDoes _not_ check if A and B are in the main prime-order subgroup.",
       "ImmediateNote": [
@@ -8978,7 +8985,8 @@
         "BN254g2",
         "BLS12_381g1",
         "BLS12_381g2",
-        "ED25519"
+        "ED25519",
+        "P384"
       ],
       "ArgDetails": [
         {
@@ -9010,11 +9018,17 @@
           "Doc": "The Edwards25519 (ed25519) curve. Points encoded as 32 byte X followed by 32 byte Y. Not valid for ec_pairing_check, which has no pairing to check.",
           "ByteEncoding": 4,
           "Version": 14
+        },
+        {
+          "Name": "P384",
+          "Doc": "NIST P-384 (secp384r1). Points encoded as 48 byte X followed by 48 byte Y. Not valid for ec_pairing_check or ec_map_to.",
+          "ByteEncoding": 6,
+          "Version": 14
         }
       ],
-      "DocCost": "BN254g1=1810; BN254g2=3430; BLS12_381g1=2950; BLS12_381g2=6530; ED25519=1600",
+      "DocCost": "BN254g1=1810; BN254g2=3430; BLS12_381g1=2950; BLS12_381g2=6530; ED25519=1600; P384=16100",
       "Doc": "for curve point A and scalar B, return the curve point BA, the point A multiplied by the scalar B.",
-      "DocExtra": "A is a curve point encoded and checked as described in `ec_add`. Scalar B is interpreted as a big-endian unsigned integer. Fails if B exceeds 32 bytes.\nB is reduced modulo the order of the main prime-order subgroup of G before use, so scalars larger than that order wrap around. When A is in that subgroup the result is the ordinary multiple of A by B. Subgroup membership is not checked, as in `ec_add`. For `BN254g2`, `BLS12_381g1`, and `BLS12_381g2`, programs must not rely on the result when A is outside the main prime-order subgroup.",
+      "DocExtra": "A is a curve point encoded and checked as described in `ec_add`. Scalar B is interpreted as a big-endian unsigned integer. Fails if B exceeds the group's scalar size, which is 32 bytes, or 48 bytes for `P384` (starting at v14).\nB is reduced modulo the order of the main prime-order subgroup of G before use, so scalars larger than that order wrap around. When A is in that subgroup the result is the ordinary multiple of A by B. Subgroup membership is not checked, as in `ec_add`. For `BN254g2`, `BLS12_381g1`, and `BLS12_381g2`, programs must not rely on the result when A is outside the main prime-order subgroup.",
       "ImmediateNote": [
         {
           "Comment": "curve index",
@@ -9105,7 +9119,8 @@
         "BN254g2",
         "BLS12_381g1",
         "BLS12_381g2",
-        "ED25519"
+        "ED25519",
+        "P384"
       ],
       "ArgDetails": [
         {
@@ -9137,11 +9152,17 @@
           "Doc": "The Edwards25519 (ed25519) curve. Points encoded as 32 byte X followed by 32 byte Y. Not valid for ec_pairing_check, which has no pairing to check.",
           "ByteEncoding": 4,
           "Version": 14
+        },
+        {
+          "Name": "P384",
+          "Doc": "NIST P-384 (secp384r1). Points encoded as 48 byte X followed by 48 byte Y. Not valid for ec_pairing_check or ec_map_to.",
+          "ByteEncoding": 6,
+          "Version": 14
         }
       ],
-      "DocCost": "BN254g1=3600 + 90 per 32 bytes of B; BN254g2=7200 + 270 per 32 bytes of B; BLS12_381g1=6500 + 95 per 32 bytes of B; BLS12_381g2=14850 + 485 per 32 bytes of B; ED25519=1200 + 385 per 32 bytes of B",
+      "DocCost": "BN254g1=3600 + 90 per 32 bytes of B; BN254g2=7200 + 270 per 32 bytes of B; BLS12_381g1=6500 + 95 per 32 bytes of B; BLS12_381g2=14850 + 485 per 32 bytes of B; ED25519=1200 + 385 per 32 bytes of B; P384=500 + 15800 per 48 bytes of B",
       "Doc": "for curve points A and scalars B, return curve point B0A0 + B1A1 + B2A2 + ... + BnAn",
-      "DocExtra": "A is a list of concatenated points, encoded and checked as described in `ec_add`. B is a list of concatenated scalars which, unlike `ec_scalar_mul`, must all be exactly 32 bytes long. Each product formed as described in `ec_scalar_mul`.\nThe operation computes the sum of the individual scalar multiplications, and is often called multi-exponentiation. AVM values are limited to 4096 bytes, so `ec_multi_scalar_mul` is limited by the size of the points in the group being operated upon.",
+      "DocExtra": "A is a list of concatenated points, encoded and checked as described in `ec_add`. B is a list of concatenated scalars which, unlike `ec_scalar_mul`, must all be exactly the group's scalar size long: 32 bytes, or 48 bytes for `P384` (starting at v14). Each product formed as described in `ec_scalar_mul`.\nThe operation computes the sum of the individual scalar multiplications, and is often called multi-exponentiation. AVM values are limited to 4096 bytes, so `ec_multi_scalar_mul` is limited by the size of the points in the group being operated upon.",
       "ImmediateNote": [
         {
           "Comment": "curve index",
@@ -9171,7 +9192,8 @@
         "BN254g2",
         "BLS12_381g1",
         "BLS12_381g2",
-        "ED25519"
+        "ED25519",
+        "P384"
       ],
       "ArgDetails": [
         {
@@ -9203,9 +9225,15 @@
           "Doc": "The Edwards25519 (ed25519) curve. Points encoded as 32 byte X followed by 32 byte Y. Not valid for ec_pairing_check, which has no pairing to check.",
           "ByteEncoding": 4,
           "Version": 14
+        },
+        {
+          "Name": "P384",
+          "Doc": "NIST P-384 (secp384r1). Points encoded as 48 byte X followed by 48 byte Y. Not valid for ec_pairing_check or ec_map_to.",
+          "ByteEncoding": 6,
+          "Version": 14
         }
       ],
-      "DocCost": "BN254g1=20; BN254g2=3100; BLS12_381g1=1850; BLS12_381g2=2340; ED25519=1300",
+      "DocCost": "BN254g1=20; BN254g2=3100; BLS12_381g1=1850; BLS12_381g2=2340; ED25519=1300; P384=50",
       "Doc": "1 if A is in the main prime-order subgroup of G (including the point at infinity) else 0. Program fails if A is not in G at all.",
       "ImmediateNote": [
         {

@@ -813,6 +813,8 @@ const (
 	// The underscore is not Go style, but these constants are spelled the way
 	// a program spells them, as BLS12_381g1 is.
 	ED25519_Monero //nolint:revive // var-naming: underscore is deliberate
+	// P384 specifies the NIST P-384 (secp384r1) curve
+	P384
 	invalidEcGroup // compile-time constant for number of fields
 )
 
@@ -820,16 +822,21 @@ const (
 // blank at every group their opcodes do not accept, which is what makes the
 // assembler reject the name. ecArithGroupNames omits ED25519_Monero, which
 // selects a map rather than a group to do arithmetic in. ecPairingGroupNames
-// omits that and ED25519, neither being valid for ec_pairing_check, the one
-// opcode that needs a pairing.
+// omits that, ED25519 and P384, none being valid for ec_pairing_check, the one
+// opcode that needs a pairing. ecMapToGroupNames omits P384, which has no map
+// here.
 var ecGroupNames [invalidEcGroup]string
 var ecArithGroupNames [invalidEcGroup]string
 var ecPairingGroupNames [invalidEcGroup]string
+var ecMapToGroupNames [invalidEcGroup]string
 
 type ecGroupSpec struct {
 	field   EcGroup
 	version uint64
-	doc     string
+	// scalarSize is the byte length of a scalar: the most ec_scalar_mul takes,
+	// and exactly what ec_multi_scalar_mul takes per point. See ecScalarSize.
+	scalarSize int
+	doc        string
 }
 
 func (fs ecGroupSpec) Field() byte {
@@ -852,12 +859,20 @@ func (fs ecGroupSpec) Modes() RunMode {
 }
 
 var ecGroupSpecs = [...]ecGroupSpec{
-	{BN254g1, pairingVersion, "G1 of the BN254 curve. Points encoded as 32 byte X following by 32 byte Y"},
-	{BN254g2, pairingVersion, "G2 of the BN254 curve. Points encoded as 64 byte X following by 64 byte Y"},
-	{BLS12_381g1, pairingVersion, "G1 of the BLS 12-381 curve. Points encoded as 48 byte X following by 48 byte Y"},
-	{BLS12_381g2, pairingVersion, "G2 of the BLS 12-381 curve. Points encoded as 96 byte X following by 96 byte Y"},
-	{ED25519, edwardsVersion, "The Edwards25519 (ed25519) curve. Points encoded as 32 byte X followed by 32 byte Y. Not valid for ec_pairing_check, which has no pairing to check."},
-	{ED25519_Monero, edwardsVersion, "The Edwards25519 curve, mapped by the function CryptoNote defined (ge_fromfe_frombytes_vartime) and Monero's hash_to_ec uses, rather than by Elligator 2. Only valid for ec_map_to, being a choice of map rather than a group."},
+	{BN254g1, pairingVersion, 32, "G1 of the BN254 curve. Points encoded as 32 byte X following by 32 byte Y"},
+	{BN254g2, pairingVersion, 32, "G2 of the BN254 curve. Points encoded as 64 byte X following by 64 byte Y"},
+	{BLS12_381g1, pairingVersion, 32, "G1 of the BLS 12-381 curve. Points encoded as 48 byte X following by 48 byte Y"},
+	{BLS12_381g2, pairingVersion, 32, "G2 of the BLS 12-381 curve. Points encoded as 96 byte X following by 96 byte Y"},
+	{ED25519, edwardsVersion, 32, "The Edwards25519 (ed25519) curve. Points encoded as 32 byte X followed by 32 byte Y. Not valid for ec_pairing_check, which has no pairing to check."},
+	{ED25519_Monero, edwardsVersion, 32, "The Edwards25519 curve, mapped by the function CryptoNote defined (ge_fromfe_frombytes_vartime) and Monero's hash_to_ec uses, rather than by Elligator 2. Only valid for ec_map_to, being a choice of map rather than a group."},
+	{P384, nistVersion, 48, "NIST P-384 (secp384r1). Points encoded as 48 byte X followed by 48 byte Y. Not valid for ec_pairing_check or ec_map_to."},
+}
+
+// ecScalarSize is the byte length of a scalar for group g, which is the byte
+// length of its group order: 32 for the groups whose order fits in 256 bits,
+// and 48 for P384.
+func ecScalarSize(g EcGroup) int {
+	return ecGroupSpecs[g].scalarSize
 }
 
 func ecGroupSpecByField(c EcGroup) (ecGroupSpec, bool) {
@@ -877,10 +892,10 @@ func (s ecGroupNameSpecMap) get(name string) (FieldSpec, bool) {
 }
 
 // EcGroups collects details about the constants used to describe EcGroups. It
-// includes every group, and is used by ec_map_to, which accepts them all. It is
-// also the documented set: the three groups here share a Name and Doc, so they
-// reference one documentation heading and anchor, and the doc generator picks
-// which of them fills in that section (see docGroupOverrides in cmd/opdoc).
+// includes every group, and is the documented set: the groups here share a Name
+// and Doc, so they reference one documentation heading and anchor, and the doc
+// generator picks which of them fills in that section (see docGroupOverrides in
+// cmd/opdoc). No opcode takes all of them.
 var EcGroups = FieldGroup{
 	"EC", "Groups",
 	ecGroupNames[:],
@@ -897,11 +912,19 @@ var ecArithGroups = FieldGroup{
 }
 
 // ecPairingGroups is the subset valid for ec_pairing_check, which is the two
-// pairing-friendly curves. Neither edwards25519 entry belongs, there being no
-// pairing on that curve to check.
+// pairing-friendly curves. Neither edwards25519 entry belongs, nor P384, there
+// being no pairing on those curves to check.
 var ecPairingGroups = FieldGroup{
 	"EC", "Groups",
 	ecPairingGroupNames[:],
+	ecGroupSpecByName,
+}
+
+// ecMapToGroups is the subset valid for ec_map_to: every group but P384, for
+// which no map is implemented.
+var ecMapToGroups = FieldGroup{
+	"EC", "Groups",
+	ecMapToGroupNames[:],
 	ecGroupSpecByName,
 }
 
@@ -2050,9 +2073,12 @@ func init() {
 		ecGroupNames[s.field] = s.field.String()
 		if s.field != ED25519_Monero { // a map, not a group to do arithmetic in
 			ecArithGroupNames[s.field] = s.field.String()
-			if s.field != ED25519 { // no pairing on edwards25519 to check
+			if s.field != ED25519 && s.field != P384 { // no pairing on these curves to check
 				ecPairingGroupNames[s.field] = s.field.String()
 			}
+		}
+		if s.field != P384 { // no map to P-384 is implemented
+			ecMapToGroupNames[s.field] = s.field.String()
 		}
 		ecGroupSpecByName[s.field.String()] = s
 	}

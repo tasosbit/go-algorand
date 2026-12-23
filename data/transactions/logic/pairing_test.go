@@ -17,8 +17,12 @@
 package logic
 
 import (
+	"bytes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"math/big"
@@ -267,7 +271,7 @@ func TestBlsG1LargeSmallEquivalent(t *testing.T) {
 		for j := 0; j < i; j++ {
 			g1points[j] = bls12381RandomG1()
 		}
-		kbytes := make([]byte, i*scalarSize)
+		kbytes := make([]byte, i*ecScalarSize(BLS12_381g1))
 		rand.Read(kbytes)
 		requireBlsG1Eq(t, g1points, kbytes)
 		g1points[0] = bls12381.G1Affine{} // Infinity at 0
@@ -298,7 +302,7 @@ func TestBlsG2LargeSmallEquivalent(t *testing.T) {
 		for j := 0; j < i; j++ {
 			g2points[j] = bls12381RandomG2()
 		}
-		kbytes := make([]byte, i*scalarSize)
+		kbytes := make([]byte, i*ecScalarSize(BLS12_381g2))
 		rand.Read(kbytes)
 		requireBlsG2Eq(t, g2points, kbytes)
 		g2points[0] = bls12381.G2Affine{} // Infinity at 0
@@ -329,7 +333,7 @@ func TestBnG1LargeSmallEquivalent(t *testing.T) {
 		for j := 0; j < i; j++ {
 			g1points[j] = bn254RandomG1()
 		}
-		kbytes := make([]byte, i*scalarSize)
+		kbytes := make([]byte, i*ecScalarSize(BN254g1))
 		rand.Read(kbytes)
 		requireBnG1Eq(t, g1points, kbytes)
 		g1points[0] = bn254.G1Affine{} // Infinity at 0
@@ -360,7 +364,7 @@ func TestBnG2LargeSmallEquivalent(t *testing.T) {
 		for j := 0; j < i; j++ {
 			g2points[j] = bn254RandomG2()
 		}
-		kbytes := make([]byte, i*scalarSize)
+		kbytes := make([]byte, i*ecScalarSize(BN254g2))
 		rand.Read(kbytes)
 		requireBnG2Eq(t, g2points, kbytes)
 		g2points[0] = bn254.G2Affine{} // Infinity at 0
@@ -577,7 +581,7 @@ func BenchmarkBn254(b *testing.B) {
 
 func BenchmarkFindMultiMulCutoff(b *testing.B) {
 	for i := 1; i < 5; i++ {
-		kbytes := make([]byte, i*scalarSize)
+		kbytes := make([]byte, i*ecScalarSize(BLS12_381g1))
 		{
 			g1points := make([]bls12381.G1Affine, i)
 			b.Run(fmt.Sprintf("bls g1 small %02d", i), func(b *testing.B) {
@@ -837,7 +841,7 @@ func TestFieldCosts(t *testing.T) { //nolint:paralleltest // manipulates opcode 
 		Name:      "xxx",
 		op:        opPop,
 		Proto:     proto("a:"),
-		OpDetails: costByField("f", &EcGroups, []int{10, 20, 30, 33, 40, 50}),
+		OpDetails: costByField("f", &EcGroups, []int{10, 20, 30, 33, 40, 50, 60}),
 	}
 
 	withOpcode(t, LogicVersion, xxx, func(opcode byte) {
@@ -870,6 +874,10 @@ func TestLinearFieldCost(t *testing.T) { //nolint:paralleltest // manipulates op
 			baseCost:  5,
 			chunkCost: 2,
 			chunkSize: 10,
+		}, {
+			baseCost:  1,
+			chunkCost: 1,
+			chunkSize: 1,
 		}, {
 			baseCost:  1,
 			chunkCost: 1,
@@ -1172,7 +1180,7 @@ var ed25519WorstScalar = func() []byte {
 	for i := 0; i <= 250; i += 5 {
 		k.SetBit(k, i, 1)
 	}
-	return leftPad(k.Bytes(), scalarSize)
+	return leftPad(k.Bytes(), ecScalarSize(ED25519))
 }()
 
 func TestEd25519WorstScalar(t *testing.T) {
@@ -1258,6 +1266,59 @@ func BenchmarkEd25519(b *testing.B) {
 			benchmarkOperation(b, "", tealBytes(moneroMapArg(b, v.hash))+"ec_map_to ED25519_Monero; pop", "int 1")
 		})
 	}
+}
+
+// BenchmarkP384 is how the P384 costs were set. They are calibrated against
+// the ED25519 costs, measured in the same run, rather than by absolute time,
+// so that the machine's speed and load cancel out: the "ref" cases time
+// ED25519 ec_scalar_mul (cost 1600) and ec_add (cost 200) as BenchmarkEd25519
+// does, and each P384 cost is the reference op's cost times the ratio of
+// ns/op, rounded up to a multiple of 50. Scalar multiplications are scaled by
+// ec_scalar_mul, and the cheaper field-arithmetic ops by ec_add.
+//
+// nistec's ScalarMult is constant time, so the scalar makes no difference to
+// the work; n-1 is used anyway, as the largest scalar that survives reduction,
+// and the random cases show that it makes no difference.
+func BenchmarkP384(b *testing.B) {
+	pt := tealBytes(p384RandomPoint())
+	worst := tealBytes(p384Pad(p384NMinus1))
+
+	edPt := tealBytes(ed25519RandomPoint())
+	b.Run("ref ed25519 add", func(b *testing.B) {
+		benchmarkOperation(b, edPt, "dup; ec_add ED25519", "len")
+	})
+	b.Run("ref ed25519 scalar_mul worst", func(b *testing.B) {
+		benchmarkOperation(b, edPt, tealBytes(ed25519WorstScalar)+"ec_scalar_mul ED25519", "len")
+	})
+
+	b.Run("add", func(b *testing.B) {
+		benchmarkOperation(b, pt, "dup; ec_add P384", "len")
+	})
+	b.Run("add identity", func(b *testing.B) {
+		benchmarkOperation(b, pt, tealBytes(p384Identity())+"ec_add P384", "len")
+	})
+
+	b.Run("scalar_mul", func(b *testing.B) {
+		benchmarkOperation(b, pt, "dup; extract 0 48; ec_scalar_mul P384", "len")
+	})
+	b.Run("scalar_mul worst", func(b *testing.B) {
+		benchmarkOperation(b, pt, worst+"ec_scalar_mul P384", "len")
+	})
+
+	for i := 0; i < 5; i++ {
+		size := 1 << uint(i)
+		dups := strings.Repeat("dup; concat;", i)
+		b.Run(fmt.Sprintf("multi_exp %d", size), func(b *testing.B) {
+			benchmarkOperation(b, pt, dups+"dup; extract 0 48;"+dups+"ec_multi_scalar_mul P384", "len")
+		})
+		b.Run(fmt.Sprintf("multi_exp %d worst", size), func(b *testing.B) {
+			benchmarkOperation(b, pt, dups+byteRepeat(p384Pad(p384NMinus1), size)+"ec_multi_scalar_mul P384", "len")
+		})
+	}
+
+	b.Run("subgroup", func(b *testing.B) {
+		benchmarkOperation(b, "", pt+"ec_subgroup_check P384; assert", "int 1")
+	})
 }
 
 // ed25519MapInputs returns two field elements that drive ec_map_to down its two
@@ -2548,4 +2609,426 @@ func TestEd25519VerifyInTeal(t *testing.T) {
 	txn.Lsig.Args = hinted(msg, sig, pub)
 	txn.Lsig.Args[2] = pub[1:]
 	testLogicBytes(t, teal, defaultSigParams(txn), "assert failed")
+}
+
+// P-384 test helpers. Points use the uncompressed 96-byte encoding (48 byte
+// big-endian X then Y), and the identity is 96 zero bytes, which is also how
+// crypto/elliptic spells the point at infinity, as (0, 0).
+
+// p384Oracle is P-384 under crypto/elliptic's generic math/big arithmetic,
+// which serves as the independent check on the opcodes. It is a copy of the
+// named curve's parameters because CurveParams methods called on
+// elliptic.P384().Params() itself dispatch to the same nistec code that the
+// opcodes use, and an oracle that is the code under test checks nothing.
+var p384Oracle = func() *elliptic.CurveParams {
+	params := *elliptic.P384().Params()
+	params.Name = "P-384 (generic)"
+	return &params
+}()
+
+func p384Encode(x, y *big.Int) []byte {
+	out := make([]byte, 96)
+	x.FillBytes(out[:48])
+	y.FillBytes(out[48:])
+	return out
+}
+
+func p384Identity() []byte { return make([]byte, 96) }
+
+func p384G() []byte { return p384Encode(p384Oracle.Gx, p384Oracle.Gy) }
+
+// p384Neg returns -P, which is (x, p-y), for a point that is not the identity.
+func p384Neg(pt []byte) []byte {
+	x := new(big.Int).SetBytes(pt[:48])
+	y := new(big.Int).SetBytes(pt[48:])
+	return p384Encode(x, new(big.Int).Sub(p384Oracle.P, y))
+}
+
+func p384RandomScalar() *big.Int {
+	for {
+		k, err := rand.Int(rand.Reader, p384Oracle.N)
+		if err != nil {
+			panic(err)
+		}
+		if k.Sign() > 0 {
+			return k
+		}
+	}
+}
+
+// p384OracleMul returns [k]P by the oracle, which takes k unreduced.
+func p384OracleMul(pt []byte, k *big.Int) []byte {
+	x, y := p384Oracle.ScalarMult(new(big.Int).SetBytes(pt[:48]), new(big.Int).SetBytes(pt[48:]), k.Bytes())
+	return p384Encode(x, y)
+}
+
+func p384OracleAdd(a, b []byte) []byte {
+	x, y := p384Oracle.Add(new(big.Int).SetBytes(a[:48]), new(big.Int).SetBytes(a[48:]),
+		new(big.Int).SetBytes(b[:48]), new(big.Int).SetBytes(b[48:]))
+	return p384Encode(x, y)
+}
+
+func p384RandomPoint() []byte { return p384OracleMul(p384G(), p384RandomScalar()) }
+
+func p384Pad(k *big.Int) []byte { return leftPad(k.Bytes(), 48) }
+
+var p384NMinus1 = new(big.Int).Sub(elliptic.P384().Params().N, big.NewInt(1))
+
+// p384TwoG is [2]G as published in the NIST point multiplication test vectors,
+// so that at least one answer is not computed by any implementation here.
+var p384TwoG = func() []byte {
+	b, err := hex.DecodeString("" +
+		"08d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96e9e4fe0e86ebe0e64f85b96a9c75295df61" +
+		"8e80f1fa5b1b3cedb7bfe8dffd6dba74b275d875bc6cc43e904e505f256ab4255ffd43e94d39e22d61501e700a940e80")
+	if err != nil {
+		panic(err)
+	}
+	return b
+}()
+
+func TestP384Oracle(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	// the oracle really is the generic code, and agrees with the vector
+	require.NotSame(t, elliptic.P384().Params(), p384Oracle)
+	require.Zero(t, p384Order.Cmp(p384Oracle.N))
+	x, y := p384Oracle.Double(p384Oracle.Gx, p384Oracle.Gy)
+	require.Equal(t, p384TwoG, p384Encode(x, y))
+	require.True(t, p384Oracle.IsOnCurve(x, y))
+}
+
+func TestP384Add(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	add := "ec_add P384;"
+	g := tealBytes(p384G())
+	id := tealBytes(p384Identity())
+
+	// G + G == 2G
+	testAccepts(t, g+g+add+tealBytes(p384TwoG)+"==", nistVersion)
+
+	// P + identity == P, identity + P == P, identity + identity == identity
+	p := p384RandomPoint()
+	pt := tealBytes(p)
+	testAccepts(t, pt+id+add+pt+"==", nistVersion)
+	testAccepts(t, id+pt+add+pt+"==", nistVersion)
+	testAccepts(t, id+id+add+id+"==", nistVersion)
+
+	// P + (-P) == identity
+	testAccepts(t, pt+tealBytes(p384Neg(p))+add+id+"==", nistVersion)
+
+	// P + Q matches the oracle, and is commutative
+	q := p384RandomPoint()
+	qt := tealBytes(q)
+	testAccepts(t, pt+qt+add+tealBytes(p384OracleAdd(p, q))+"==", nistVersion)
+	testAccepts(t, pt+qt+add+qt+pt+add+"==", nistVersion)
+
+	// P + P, which takes the doubling path, matches the oracle
+	testAccepts(t, pt+pt+add+tealBytes(p384OracleAdd(p, p))+"==", nistVersion)
+
+	// bad lengths
+	testPanics(t, pt+"int 95; bzero;"+add+"len", nistVersion, "bad P384 point length")
+	testPanics(t, "int 97; bzero;"+pt+add+"len", nistVersion, "bad P384 point length")
+	testPanics(t, pt+"byte 0x;"+add+"len", nistVersion, "bad P384 point length")
+	// 64 zero bytes is ED25519's length, and not an identity here
+	testPanics(t, pt+"int 64; bzero;"+add+"len", nistVersion, "bad P384 point length")
+}
+
+func TestP384ScalarMul(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	mul := "ec_scalar_mul P384;"
+	g := tealBytes(p384G())
+	id := tealBytes(p384Identity())
+	n := p384Oracle.N
+
+	// k = n-1 gives -G
+	testAccepts(t, g+tealBytes(p384Pad(p384NMinus1))+mul+tealBytes(p384Neg(p384G()))+"==", nistVersion)
+	// k = n+1 is reduced, and gives G
+	testAccepts(t, g+tealBytes(new(big.Int).Add(n, big.NewInt(1)).Bytes())+mul+g+"==", nistVersion)
+	// k = n, and k = 0 however it is spelled, give the identity
+	testAccepts(t, g+tealBytes(n.Bytes())+mul+id+"==", nistVersion)
+	testAccepts(t, g+"byte 0x;"+mul+id+"==", nistVersion)
+	testAccepts(t, g+"int 0; itob;"+mul+id+"==", nistVersion)
+	testAccepts(t, g+"int 48; bzero;"+mul+id+"==", nistVersion)
+	// short scalars need no padding
+	testAccepts(t, g+"byte 0x01;"+mul+g+"==", nistVersion)
+	testAccepts(t, g+"byte 0x02;"+mul+tealBytes(p384TwoG)+"==", nistVersion)
+	// the identity times anything is the identity
+	testAccepts(t, id+tealBytes(p384Pad(p384RandomScalar()))+mul+id+"==", nistVersion)
+
+	// a random point and scalar match the oracle
+	p := p384RandomPoint()
+	k := p384RandomScalar()
+	testAccepts(t, tealBytes(p)+tealBytes(p384Pad(k))+mul+tealBytes(p384OracleMul(p, k))+"==", nistVersion)
+
+	// the largest 48 byte scalar, 2^384-1, is well above n, and is reduced
+	ones := bytes.Repeat([]byte{0xff}, 48)
+	big1s := new(big.Int).SetBytes(ones)
+	require.Positive(t, big1s.Cmp(n))
+	testAccepts(t, tealBytes(p)+tealBytes(ones)+mul+tealBytes(p384OracleMul(p, big1s))+"==", nistVersion)
+
+	// 49 bytes is too many, even when it is all zeros
+	testPanics(t, g+"int 49; bzero;"+mul+"len", nistVersion, "scalar len is 49, exceeds 48")
+	testPanics(t, g+tealBytes(append([]byte{0}, p384Pad(k)...))+mul+"len", nistVersion, "scalar len is 49")
+
+	// the 32 byte limit of the other groups is unchanged
+	testPanics(t, tealBytes(ed25519RandomPoint())+"int 33; bzero; ec_scalar_mul ED25519; len",
+		edwardsVersion, "scalar len is 33, exceeds 32")
+	testPanics(t, "int 64; bzero; int 48; bzero; ec_scalar_mul BN254g1; len",
+		pairingVersion, "scalar len is 48, exceeds 32")
+}
+
+func TestP384MultiScalarMul(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	//nolint:paralleltest // Not parallel because it modifies testLogicBudget
+
+	// a multi-exp over two or more P-384 points costs more than the default
+	// budget, so use the most that a group of logicsigs could have
+	was := testLogicBudget
+	testLogicBudget = 16 * 20_000
+	defer func() { testLogicBudget = was }()
+
+	msm := "ec_multi_scalar_mul P384;"
+	mul := "ec_scalar_mul P384;"
+	add := "ec_add P384;"
+	id := tealBytes(p384Identity())
+
+	p := p384RandomPoint()
+	q := p384RandomPoint()
+	a := p384RandomScalar()
+	b := p384RandomScalar()
+	points := tealBytes(append(slices.Clone(p), q...))
+	scalars := tealBytes(append(p384Pad(a), p384Pad(b)...))
+
+	// [P, Q] . [a, b] is a*P + b*Q, computed by two scalar_muls and an add
+	expected := tealBytes(p) + tealBytes(p384Pad(a)) + mul + tealBytes(q) + tealBytes(p384Pad(b)) + mul + add
+	testAccepts(t, points+scalars+msm+expected+"==", nistVersion)
+	// and by the oracle
+	oracle := p384OracleAdd(p384OracleMul(p, a), p384OracleMul(q, b))
+	testAccepts(t, points+scalars+msm+tealBytes(oracle)+"==", nistVersion)
+
+	// u1*G + u2*Q, the shape of an ECDSA verification
+	gq := tealBytes(append(p384G(), q...))
+	oracle = p384OracleAdd(p384OracleMul(p384G(), a), p384OracleMul(q, b))
+	testAccepts(t, gq+scalars+msm+tealBytes(oracle)+"==", nistVersion)
+
+	// a single point
+	testAccepts(t, tealBytes(p)+tealBytes(p384Pad(a))+msm+tealBytes(p384OracleMul(p, a))+"==", nistVersion)
+	testAccepts(t, tealBytes(p)+tealBytes(p384Pad(p384NMinus1))+msm+tealBytes(p384Neg(p))+"==", nistVersion)
+	testAccepts(t, tealBytes(p)+"int 48; bzero;"+msm+id+"==", nistVersion)
+
+	// scalars at or above n are reduced, as ec_scalar_mul reduces them
+	ones := bytes.Repeat([]byte{0xff}, 48)
+	testAccepts(t, tealBytes(p)+tealBytes(ones)+msm+tealBytes(p)+tealBytes(ones)+mul+"==", nistVersion)
+	testAccepts(t, tealBytes(p)+tealBytes(p384Oracle.N.Bytes())+msm+id+"==", nistVersion)
+
+	// terms that cancel, and identity points among them
+	cancel := tealBytes(append(slices.Clone(p), p384Neg(p)...))
+	same := tealBytes(append(p384Pad(a), p384Pad(a)...))
+	testAccepts(t, cancel+same+msm+id+"==", nistVersion)
+	withID := tealBytes(append(slices.Clone(p), p384Identity()...))
+	testAccepts(t, withID+scalars+msm+tealBytes(p384OracleMul(p, a))+"==", nistVersion)
+
+	// scalars must be exactly 48 bytes apiece
+	testPanics(t, points+"int 94; bzero;"+msm+"len", nistVersion, "bad scalars length 94. Expected 96")
+	testPanics(t, tealBytes(p)+"int 47; bzero;"+msm+"len", nistVersion, "bad scalars length 47. Expected 48")
+	testPanics(t, tealBytes(p)+"int 49; bzero;"+msm+"len", nistVersion, "bad scalars length 49. Expected 48")
+	testPanics(t, tealBytes(p)+"int 32; bzero;"+msm+"len", nistVersion, "bad scalars length 32. Expected 48")
+	testPanics(t, tealBytes(p)+scalars+msm+"len", nistVersion, "bad scalars length 96. Expected 48")
+	// and the points 96 bytes apiece
+	testPanics(t, "int 95; bzero; int 48; bzero;"+msm+"len", nistVersion, "bad P384 points length 95")
+	testPanics(t, "int 191; bzero; int 96; bzero;"+msm+"len", nistVersion, "bad P384 points length 191")
+
+	// the 32 byte scalars of the other groups are unchanged
+	testPanics(t, tealBytes(ed25519RandomPoint())+"int 48; bzero; ec_multi_scalar_mul ED25519; len",
+		edwardsVersion, "bad scalars length 48. Expected 32")
+
+	// costed by the 48 byte scalar, so by the point
+	cd := OpsByName[nistVersion]["ec_multi_scalar_mul"].Immediates[0].fieldCosts[P384]
+	require.EqualValues(t, 48, cd.chunkSize)
+	for n := 1; n <= 4; n++ {
+		stack := []stackValue{{Bytes: make([]byte, 96*n)}, {Bytes: make([]byte, 48*n)}}
+		require.Equal(t, cd.baseCost+n*cd.chunkCost, cd.compute(nil, 0, stack))
+	}
+}
+
+func TestP384Decode(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	//nolint:paralleltest // Not parallel because it modifies testLogicBudget
+
+	// a multi-exp over two or more P-384 points costs more than the default
+	// budget, so use the most that a group of logicsigs could have
+	was := testLogicBudget
+	testLogicBudget = 16 * 20_000
+	defer func() { testLogicBudget = was }()
+
+	gx, gy := p384Oracle.Gx, p384Oracle.Gy
+	pMod := p384Oracle.P
+	g := tealBytes(p384G())
+
+	// x = 0 is on the curve, b being a square mod p, so (0, sqrt(b)) is a
+	// point, and only (0, 0) spells the identity. Its x is small enough to
+	// have a non-canonical alias below 2^384, as is x = 2's.
+	sqrtB := new(big.Int).ModSqrt(p384Oracle.B, pMod)
+	require.NotNil(t, sqrtB)
+	zeroX := p384Encode(big.NewInt(0), sqrtB)
+	require.True(t, p384Oracle.IsOnCurve(big.NewInt(0), sqrtB))
+	two := big.NewInt(2)
+	rhs := new(big.Int).Exp(two, big.NewInt(3), pMod)
+	rhs.Sub(rhs, big.NewInt(6)).Add(rhs, p384Oracle.B).Mod(rhs, pMod)
+	twoY := new(big.Int).ModSqrt(rhs, pMod)
+	require.NotNil(t, twoY)
+	require.True(t, p384Oracle.IsOnCurve(two, twoY))
+
+	testAccepts(t, tealBytes(zeroX)+"ec_subgroup_check P384", nistVersion)
+	testAccepts(t, tealBytes(zeroX)+g+"ec_add P384;"+tealBytes(p384OracleAdd(zeroX, p384G()))+"==", nistVersion)
+	testAccepts(t, tealBytes(zeroX)+tealBytes(p384Neg(zeroX))+"ec_add P384;"+tealBytes(p384Identity())+"==", nistVersion)
+
+	// aliases must fit in 48 bytes, or they test nothing
+	limit := new(big.Int).Lsh(big.NewInt(1), 384)
+	require.Equal(t, -1, new(big.Int).Add(pMod, two).Cmp(limit))
+
+	bad := map[string][]byte{
+		"x = p":           p384Encode(pMod, gy),
+		"y = p":           p384Encode(gx, pMod),
+		"x = 0 + p alias": p384Encode(pMod, sqrtB),
+		"x = 2 + p alias": p384Encode(new(big.Int).Add(pMod, two), twoY),
+		"off curve":       p384Encode(gx, new(big.Int).Add(gy, big.NewInt(1))),
+		"x = 0, y = 1":    p384Encode(big.NewInt(0), big.NewInt(1)),
+		"x = 0, y = p":    p384Encode(big.NewInt(0), pMod),
+		"x = 1, y = 0":    p384Encode(big.NewInt(1), big.NewInt(0)),
+		"y = 0":           p384Encode(gx, big.NewInt(0)),
+		"all 0xff":        bytes.Repeat([]byte{0xff}, 96),
+		"y = 2^384 - 1":   append(p384Encode(gx, gy)[:48], bytes.Repeat([]byte{0xff}, 48)...),
+	}
+	for name, pt := range bad {
+		require.Len(t, pt, 96, name)
+		x, y := new(big.Int).SetBytes(pt[:48]), new(big.Int).SetBytes(pt[48:])
+		require.False(t, p384Oracle.IsOnCurve(x, y), name)
+		b := tealBytes(pt)
+		t.Run(name, func(t *testing.T) { //nolint:paralleltest // the budget is restored when the parent returns
+			testPanics(t, b+g+"ec_add P384; len", nistVersion, "invalid P384 point")
+			testPanics(t, g+b+"ec_add P384; len", nistVersion, "invalid P384 point")
+			testPanics(t, b+"byte 0x01; ec_scalar_mul P384; len", nistVersion, "invalid P384 point")
+			testPanics(t, b+"int 48; bzero; ec_multi_scalar_mul P384; len", nistVersion, "invalid P384 point")
+			testPanics(t, g+b+"concat; int 96; bzero; ec_multi_scalar_mul P384; len", nistVersion, "invalid P384 point")
+			testPanics(t, b+"ec_subgroup_check P384", nistVersion, "invalid P384 point")
+		})
+	}
+}
+
+func TestP384SubgroupCheck(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	check := "ec_subgroup_check P384"
+
+	// P-384 has cofactor 1, so every point that decodes is in the group
+	testAccepts(t, tealBytes(p384RandomPoint())+check, nistVersion)
+	testAccepts(t, tealBytes(p384G())+check, nistVersion)
+	testAccepts(t, tealBytes(p384TwoG)+check, nistVersion)
+	testAccepts(t, tealBytes(p384Identity())+check, nistVersion)
+
+	// and one that does not decode fails, rather than returning 0
+	offCurve := p384Encode(p384Oracle.Gx, new(big.Int).Add(p384Oracle.Gy, big.NewInt(1)))
+	testPanics(t, tealBytes(offCurve)+check, nistVersion, "invalid P384 point")
+	testPanics(t, "int 95; bzero;"+check, nistVersion, "bad P384 point length")
+}
+
+func TestP384Version(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	t.Parallel()
+
+	require.EqualValues(t, 14, nistVersion)
+	require.EqualValues(t, 6, P384)
+
+	// P384 was introduced in v14; earlier versions reject it at assembly
+	for _, test := range []struct{ op, args string }{
+		{"ec_add", "byte 0x00; byte 0x00;"},
+		{"ec_scalar_mul", "byte 0x00; byte 0x00;"},
+		{"ec_multi_scalar_mul", "byte 0x00; byte 0x00;"},
+		{"ec_subgroup_check", "byte 0x00;"},
+	} {
+		testProg(t, test.args+test.op+" P384", nistVersion-1,
+			exp(1, test.op+" P384 field was introduced in v14. Missed #pragma version?"))
+		testProg(t, test.args+test.op+" P384", nistVersion) // ok at v14
+		testProg(t, test.args+test.op+" P384", AssemblerMaxVersion)
+
+		// and at evaluation, since hand-written bytecode never passes through
+		// the assembler
+		ops := testProg(t, "#pragma autosalt false\n"+test.args+test.op+" BLS12_381g1", pairingVersion)
+		ops.Program[len(ops.Program)-1] = byte(P384)
+		testLogicBytes(t, ops.Program, defaultSigParams(), "invalid "+test.op+" group P384")
+	}
+
+	// It is not valid for ec_pairing_check, there being no pairing on it, nor
+	// for ec_map_to, which this does not implement for it, at any version
+	for _, test := range []struct{ op, args string }{
+		{"ec_pairing_check", "byte 0x00; byte 0x00;"},
+		{"ec_map_to", "byte 0x00;"},
+	} {
+		for _, v := range []uint64{pairingVersion, nistVersion - 1, nistVersion, AssemblerMaxVersion} {
+			testProg(t, test.args+test.op+" P384", v,
+				exp(1, test.op+" unknown field: \"P384\""))
+		}
+		// eval rejects the byte before it charges for it
+		for _, v := range []uint64{pairingVersion, nistVersion} {
+			ops := testProg(t, "#pragma autosalt false\n"+test.args+test.op+" BLS12_381g1", v)
+			ops.Program[len(ops.Program)-1] = byte(P384)
+			testLogicBytes(t, ops.Program, defaultSigParams(),
+				fmt.Sprintf("%s unknown field: %d", test.op, P384))
+		}
+	}
+
+	// the documented set lists it, so that the shared EC section does, and
+	// the opcodes' own groups agree with the rulings above
+	require.Contains(t, EcGroups.Names, "P384")
+	require.Equal(t, "P384", ecArithGroups.Names[P384])
+	require.Empty(t, ecPairingGroups.Names[P384])
+	require.Empty(t, ecMapToGroups.Names[P384])
+	// and ec_map_to still accepts everything else it did
+	for _, g := range []EcGroup{BN254g1, BN254g2, BLS12_381g1, BLS12_381g2, ED25519, ED25519_Monero} {
+		require.Equal(t, g.String(), ecMapToGroups.Names[g])
+	}
+}
+
+// TestP384EcdsaVerify checks an ECDSA P-384 signature the way a program would:
+// u1*G + u2*Q by one ec_multi_scalar_mul, then its x mod n against r. The
+// caller supplies u1 and u2, which take a modular inverse of s to compute.
+func TestP384EcdsaVerify(t *testing.T) {
+	partitiontest.PartitionTest(t)
+	//nolint:paralleltest // Not parallel because it modifies testLogicBudget
+
+	// a multi-exp over two or more P-384 points costs more than the default
+	// budget, so use the most that a group of logicsigs could have
+	was := testLogicBudget
+	testLogicBudget = 16 * 20_000
+	defer func() { testLogicBudget = was }()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	digest := sha512.Sum384([]byte("attack at dawn"))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	require.NoError(t, err)
+	require.True(t, ecdsa.Verify(&priv.PublicKey, digest[:], r, s))
+
+	n := p384Oracle.N
+	e := new(big.Int).SetBytes(digest[:]) // 384 bits, as n is, so no truncation
+	w := new(big.Int).ModInverse(s, n)
+	u1 := new(big.Int).Mod(new(big.Int).Mul(e, w), n)
+	u2 := new(big.Int).Mod(new(big.Int).Mul(r, w), n)
+
+	q := p384Encode(priv.PublicKey.X, priv.PublicKey.Y)
+	verify := func(r *big.Int) string {
+		return tealBytes(append(p384G(), q...)) +
+			tealBytes(append(p384Pad(u1), p384Pad(u2)...)) +
+			"ec_multi_scalar_mul P384; extract 0 48;" +
+			tealBytes(n.Bytes()) + "b%;" + tealBytes(r.Bytes()) + "b=="
+	}
+	testAccepts(t, verify(r), nistVersion)
+	testRejects(t, verify(new(big.Int).Add(r, big.NewInt(1))), nistVersion)
 }
