@@ -297,12 +297,15 @@ func _() {
 	_ = x[BN254g2-1]
 	_ = x[BLS12_381g1-2]
 	_ = x[BLS12_381g2-3]
-	_ = x[invalidEcGroup-4]
+	_ = x[ED25519-4]
+	_ = x[ED25519_Monero-5]
+	_ = x[P384-6]
+	_ = x[invalidEcGroup-7]
 }
 
-const _EcGroup_name = "BN254g1BN254g2BLS12_381g1BLS12_381g2invalidEcGroup"
+const _EcGroup_name = "BN254g1BN254g2BLS12_381g1BLS12_381g2ED25519ED25519_MoneroP384invalidEcGroup"
 
-var _EcGroup_index = [...]uint8{0, 7, 14, 25, 36, 50}
+var _EcGroup_index = [...]uint8{0, 7, 14, 25, 36, 43, 57, 61, 75}
 
 func (i EcGroup) String() string {
 	idx := int(i) - 0

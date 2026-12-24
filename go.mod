@@ -6,6 +6,7 @@ toolchain go1.27.4
 
 require (
 	filippo.io/edwards25519 v1.2.0
+	filippo.io/nistec v0.0.4
 	github.com/DataDog/zstd v1.5.7
 	github.com/algorand/avm-abi v0.2.0
 	github.com/algorand/falcon v0.2.0
